@@ -18,7 +18,8 @@ use sonos_fake::{FakeTrack, Fault, Household, PlayerId};
 
 use test_support::audiobookshelf::{AbsUser, Audiobookshelf, EPISODE_DURATIONS};
 use test_support::bridge::{
-    GROUP_FAILED, SESSION_INVALID, TestBridge, clock_toml, home_with_sonos_toml,
+    GROUP_FAILED, GroupControl, NO_HANDOFF, SESSION_INVALID, TestBridge, clock_toml,
+    home_with_sonos_toml,
 };
 use test_support::{WITHIN, eventually};
 
@@ -2064,21 +2065,40 @@ async fn takeover_subscription_failure_recovers_and_never_counts_as_a_source_cha
     let response = reqwest::Client::new()
         .request(reqwest::Method::from_bytes(b"NOTIFY").unwrap(), format!("{}/sonos/events", setup.bridge.url()))
         .header("NT", "upnp:event").header("NTS", "upnp:propchange")
-        .header("SID", sid).header("SEQ", seq.wrapping_sub(1).to_string())
+        .header("SID", &sid).header("SEQ", seq.wrapping_sub(1).to_string())
         .body(r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><ZoneGroupState>hint</ZoneGroupState></e:property></e:propertyset>"#)
         .send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     setup.household.reject_subscriptions(false);
+    let renewals = setup.household.renewals();
     setup.advance(6).await;
+    eventually(
+        "the refused renewal was never retried",
+        WITHIN,
+        async || setup.household.renewals() > renewals,
+    )
+    .await;
+    // Past the original 60-second grant, after the cadence at 60: only a callback through
+    // the renewed lease, still the original SID, can end the Handoff before the next one.
+    setup.advance(24).await;
+    setup
+        .wait_for_progress(&setup.alice, &setup.episode(0), (61.0, false))
+        .await;
+    assert_eq!(
+        setup
+            .household
+            .transport_subscription(&setup.kitchen)
+            .map(|(renewed, _)| renewed),
+        Some(sid)
+    );
     setup.household.play(
         &setup.kitchen,
         FakeTrack::new("External", Duration::from_secs(3600)),
     );
-    setup.advance(6).await;
     setup.wait_until_no_handoff().await;
     assert_eq!(
         setup.progress(&setup.alice, &setup.episode(0)).await,
-        Some((31.0, false))
+        Some((61.0, false))
     );
 }
 
@@ -2476,9 +2496,15 @@ async fn takeover_callback_boundary_rejects_bad_input_and_preserves_replacement(
         client.get(&url).send().await.unwrap().status(),
         StatusCode::METHOD_NOT_ALLOWED
     );
+    // The live lease's own SID, SEQ and a valid body: only the event subtype header is wrong.
     assert_eq!(
         client
             .request(Method::from_bytes(b"NOTIFY").unwrap(), &url)
+            .header("NT", "upnp:event")
+            .header("NTS", "upnp:propchanged")
+            .header("SID", &sid)
+            .header("SEQ", seq.to_string())
+            .body(body.clone())
             .send()
             .await
             .unwrap()
@@ -2884,6 +2910,201 @@ async fn a_replacement_after_a_failed_takeover_end_writes_no_progress_again() {
         setup.progress(&setup.alice, &setup.episode(0)).await,
         Some((12.0, false))
     );
+    // The old supervisor's finalized state is gone with it: the replacement is controlled.
+    setup.pause().await;
+}
+
+/// Once Takeover's final Progress was written and only removing the Handoff remains, Handoff
+/// controls are refused before touching Kitchen or Progress, though the old stream plays
+/// again; volume, which needs no Handoff, still works.
+#[tokio::test]
+async fn controls_after_a_failed_takeover_end_neither_act_nor_write() {
+    let mut setup = setup().await;
+    let (old_stream, lock) = takeover_whose_end_fails(&mut setup).await;
+    let api = setup.bridge.api();
+    let kitchen = setup.kitchen.uuid();
+    let before = setup.household.actions_of(&setup.kitchen);
+    for control in [
+        GroupControl::Pause,
+        GroupControl::Skip(Skip::Back15),
+        GroupControl::Skip(Skip::Forward30),
+    ] {
+        assert_eq!(
+            api.control_error(&setup.bobs, kitchen, control).await,
+            NO_HANDOFF,
+            "{control:?}"
+        );
+    }
+    // Paused by hand, as the Sonos app would: Resume has something to do, and is refused too.
+    setup.household.pause(&setup.kitchen);
+    assert_eq!(
+        api.control_error(&setup.bobs, kitchen, GroupControl::Resume)
+            .await,
+        NO_HANDOFF
+    );
+    assert_eq!(
+        setup.household.transport_state(&setup.kitchen),
+        "PAUSED_PLAYBACK"
+    );
+    let sent = |actions: Vec<String>| {
+        actions
+            .into_iter()
+            .filter(|action| !action.contains("#Get"))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        sent(setup.household.actions_of(&setup.kitchen)),
+        sent(before),
+        "a refused control reached Kitchen"
+    );
+    assert_eq!(api.set_group_volume(&setup.bobs, kitchen, 20).await, 20);
+    assert_eq!(
+        setup.progress(&setup.alice, &setup.episode(0)).await,
+        Some((12.0, false))
+    );
+    lock.execute_batch("ROLLBACK;").unwrap();
+    setup.advance(30).await;
+    setup.wait_until_no_handoff().await;
+    assert_gone(&old_stream).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &setup.episode(0)).await,
+        Some((12.0, false))
+    );
+}
+
+/// Kitchen regrouped (Office joins it) after Alice's Handoff was cached at 30 seconds and
+/// stopped there; Takeover waits for Alice's key check while Bob's start wins Kitchen's turn,
+/// finding it with no source (`unreadable`: its position read held, never answering). The
+/// replacement still writes Alice's final Progress from the cache.
+async fn regroup_then_replacement_on(unreadable: bool) {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    let old_stream = alice_playing(&setup, 30).await;
+    setup.household.stop(&setup.kitchen);
+    setup.advance_and_settle(30).await;
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    let identities = proxy.identity_requests();
+    let identity = proxy.hold_next_identity();
+    setup.household.join(&setup.office, &setup.kitchen);
+    eventually(
+        "the Takeover's identity check never arrived",
+        WITHIN,
+        async || proxy.identity_requests() > identities,
+    )
+    .await;
+    let held = if unreadable {
+        Some(
+            setup
+                .household
+                .hold_next_call(&setup.kitchen, "GetPositionInfo"),
+        )
+    } else {
+        setup.household.select_source(&setup.kitchen, "");
+        None
+    };
+    setup.start(&setup.bobs, &setup.episode(1), None).await;
+    assert_bobs_handoff_listed(&setup).await;
+    drop((held, identity));
+    assert_gone(&old_stream).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((30.0, false))
+    );
+}
+
+#[tokio::test]
+async fn takeover_by_regroup_writes_the_cached_position_when_a_replacement_finds_no_source() {
+    regroup_then_replacement_on(false).await;
+}
+
+#[tokio::test]
+async fn takeover_by_regroup_writes_the_cached_position_when_a_replacement_cannot_read() {
+    regroup_then_replacement_on(true).await;
+}
+
+/// Kitchen, still playing the old stream at 605 seconds of a 600-second Item whose length it
+/// doesn't tell, regroups; Bob's start wins while Takeover checks Alice's key. Takeover's
+/// final Progress is the fresh position over the cached 590, never Finished.
+#[tokio::test]
+async fn takeover_by_regroup_while_playing_is_never_finished_when_a_replacement_wins() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    setup
+        .set_progress(&setup.alice, &episode, 590.0, false)
+        .await;
+    setup.start(&setup.alices, &episode, None).await;
+    setup.advance_and_settle(15).await;
+    assert_eq!(setup.household.transport_state(&setup.kitchen), "PLAYING");
+    assert_eq!(
+        setup.household.position(&setup.kitchen),
+        Duration::from_secs(605)
+    );
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((590.0, false))
+    );
+    let identities = proxy.identity_requests();
+    let identity = proxy.hold_next_identity();
+    setup.household.join(&setup.office, &setup.kitchen);
+    eventually(
+        "the Takeover's identity check never arrived",
+        WITHIN,
+        async || proxy.identity_requests() > identities,
+    )
+    .await;
+    setup.start(&setup.bobs, &setup.episode(1), None).await;
+    assert_bobs_handoff_listed(&setup).await;
+    drop(identity);
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((605.0, false))
+    );
+}
+
+/// Bedroom leaves Kitchen's Group, Kitchen staying coordinator: fewer members, all of them
+/// known, is a regroup on its own.
+#[tokio::test]
+async fn takeover_by_a_member_leaving_under_the_same_coordinator() {
+    let setup = setup().await;
+    let bedroom = setup.household.add_player("Bedroom");
+    setup.household.join(&bedroom, &setup.kitchen);
+    let old_stream = alice_playing(&setup, 30).await;
+    let episode = setup.episode(0);
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    setup.household.leave(&bedroom);
+    setup.wait_until_no_handoff().await;
+    assert_gone(&old_stream).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((30.0, false))
+    );
+}
+
+/// A topology read that never answers (Kitchen's held, Office hanging) is no verdict: the
+/// cadence visit still reads Kitchen and writes, and the Handoff stays.
+#[tokio::test]
+async fn a_topology_read_that_fails_does_not_cost_a_cadence_write() {
+    let mut setup = setup_without_subscriptions().await;
+    let episode = setup.episode(0);
+    alice_playing(&setup, 30).await;
+    setup.household.set_fault(&setup.office, Fault::Hang);
+    let mut gate = setup
+        .household
+        .hold_next_call(&setup.kitchen, "GetZoneGroupState");
+    setup.advance(30).await;
+    gate.arrived().await;
+    setup
+        .bridge
+        .wait_for_event(|event| event["message"] == "Sonos event topology timed out");
+    setup
+        .wait_for_progress(&setup.alice, &episode, (60.0, false))
+        .await;
+    gate.release();
+    assert_eq!(setup.handoffs().await, 1);
 }
 
 #[tokio::test]

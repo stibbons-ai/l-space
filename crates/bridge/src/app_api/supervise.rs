@@ -172,12 +172,12 @@ pub(super) struct Replaced {
     pub(super) finished: Option<ProgressUpdate>,
     /// Last reliable old-stream position; none without a supervisor.
     pub(super) position: Option<Duration>,
-    /// Finished was written, or its tries ran out (logged as lost), or Takeover's final Progress
-    /// was attempted; only removing the Handoff from the store remains, so a replacement writes
-    /// no Progress for it.
-    pub(super) finish_settled: bool,
-    /// A healthy topology read showed the Group regrouped: Takeover, even if the old stream is
-    /// still loaded, stopped.
+    /// The supervisor's final Progress is settled: Finished was written, or its tries ran out
+    /// (logged as lost), or Takeover's final Progress was attempted; only removing the Handoff
+    /// from the store remains, so a replacement writes no Progress for it.
+    pub(super) settled: bool,
+    /// A healthy topology read showed the Group regrouped: Takeover, whatever the old stream
+    /// does now.
     pub(super) regrouped: bool,
     /// What the supervisor last saw of the Group; none without a supervisor.
     last: Option<Seen>,
@@ -367,10 +367,19 @@ impl<S: Store> Supervisors<S> {
             length: known.length,
             finished,
             position: Some(known.position),
-            finish_settled: known.finalized || matches!(known.ending, Some(Ending::Store)),
+            settled: known.finalized || matches!(known.ending, Some(Ending::Store)),
             regrouped: known.regrouped,
             last: Some(known.last),
         }
+    }
+
+    /// The stream of Group `group`'s Handoff whose Takeover's final Progress was attempted,
+    /// holding the Group's turn: only removing it from the store remains, so no control acts
+    /// on it. A replacement stops that supervisor under the turn, so this never names another.
+    pub(super) fn finalized(&self, group: &str) -> Option<StreamId> {
+        let running = self.lock();
+        let running = running.get(group)?;
+        lock(&running.known).finalized.then_some(running.stream)
     }
 
     /// Tells the supervisor of Group `group`'s Handoff, if any, how a control just left the
@@ -676,20 +685,20 @@ impl<S: Store> Supervisor<S> {
         }
         let group = &self.handoff.group;
         let due = cadence && self.known().last.playing.is_some();
-        // Topology and identity checks do not hold the Group's turn.
-        let groups = match tokio::time::timeout(GROUP_TIME, self.controls.sonos.topology()).await {
-            Ok(Ok(groups)) => groups,
-            Ok(Err(error)) => {
-                tracing::warn!(group, %error, "cannot reconcile Sonos event topology");
-                self.skipped(due, "topology failed");
-                return Continue((true, Then::Wait));
-            }
-            Err(_) => {
-                tracing::warn!(group, "Sonos event topology timed out");
-                self.skipped(due, "topology timed out");
-                return Continue((true, Then::Wait));
-            }
-        };
+        // Topology and identity checks do not hold the Group's turn. A failed read is no
+        // verdict: playback is still reconciled, and the hint is retried.
+        let (retry, groups) =
+            match tokio::time::timeout(GROUP_TIME, self.controls.sonos.topology()).await {
+                Ok(Ok(groups)) => (false, groups),
+                Ok(Err(error)) => {
+                    tracing::warn!(group, %error, "cannot reconcile Sonos event topology");
+                    (true, Vec::new())
+                }
+                Err(_) => {
+                    tracing::warn!(group, "Sonos event topology timed out");
+                    (true, Vec::new())
+                }
+            };
         let current = groups.iter().find(|current| current.id == *group);
         let regrouped = !groups.is_empty()
             && current.is_none_or(|current| {
@@ -770,12 +779,12 @@ impl<S: Store> Supervisor<S> {
             };
             if !plays_stream(&playback, &self.stream) {
                 self.empty_source(at, cadence);
-                return Continue((false, Then::Wait));
+                return Continue((retry, Then::Wait));
             }
             return self
                 .observed(&found, &playback, at, cadence, checked)
                 .await
-                .map_continue(|next| (false, next));
+                .map_continue(|next| (retry, next));
         }
         let (position, length, ending) = {
             let known = self.known();

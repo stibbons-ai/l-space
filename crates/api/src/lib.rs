@@ -545,7 +545,8 @@ pub enum ApiError {
     #[error("item_not_playable")]
     ItemNotPlayable,
     /// The Group has no active Handoff to control, or plays something other than its
-    /// Handoff's stream, including when it reports no URI. No control was sent and this
+    /// Handoff's stream, including when it reports no URI, or its Handoff's Takeover already
+    /// attempted final Progress and only its removal remains. No control was sent and this
     /// control wrote no Progress. Reconciliation ends the Handoff only with positive foreign
     /// source or membership/coordinator evidence; an empty URI alone may retain it indefinitely.
     /// A forward skip that needed the Item's length can also have revoked its starter's key,

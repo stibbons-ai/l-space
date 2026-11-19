@@ -1164,7 +1164,8 @@ impl<S: Store> AppApi<S> {
         let controlled = tokio::spawn(async move {
             let not_done = "a control not sent";
             let _turn = turn.take(&task_group, CONTROL_TURN_TIME, not_done).await?;
-            let controlled = controls.control(&task_group, control).await;
+            let finalized = supervisors.finalized(&task_group);
+            let controlled = controls.control(&task_group, control, finalized).await;
             // Still holding the turn, so the supervisor told is this Handoff's.
             if let Ok((playback, position)) = &controlled {
                 supervisors.seen(&task_group, playback, *position);
@@ -1546,9 +1547,11 @@ impl<S> Clone for Controls<S> {
 
 impl<S: Store> Controls<S> {
     /// Has Group `group` do `control` on its Handoff; only while the Group plays the
-    /// Handoff's stream, else no control is sent to it ([`ApiError::NoHandoff`]). A Group
-    /// already paused (or playing) is sent nothing for a pause (or resume). After a pause or
-    /// a skip, the Group's position is written as Progress for the starter, with the
+    /// Handoff's stream and Takeover hasn't finalized it (`finalized`, whose only remaining
+    /// step is its removal from the store), else no control is sent to it and nothing written
+    /// ([`ApiError::NoHandoff`]). A Group already paused (or playing) is sent nothing for a
+    /// pause (or resume). After a pause or a skip, the Group's position is written as
+    /// Progress for the starter, with the
     /// Handoff's key, once the Library Server confirmed that key still acts for the starter:
     /// for a pause, where the Group tells it paused (read right after the pause, playing or
     /// paused on the Handoff's stream; if that read fails, is late, or tells no such position,
@@ -1562,6 +1565,7 @@ impl<S: Store> Controls<S> {
         &self,
         group: &str,
         control: Control,
+        finalized: Option<store::StreamId>,
     ) -> Result<(Playback, Option<Duration>), ApiError> {
         let mut group_time = Budget(sonos::CONTROL_TIMEOUT);
         let mut library_time = Budget(CONTROL_LIBRARY_SERVER_TIME);
@@ -1571,6 +1575,10 @@ impl<S: Store> Controls<S> {
             || matches!(control, Control::Skip(_));
         let controlled = async {
             let found = self.playing_handoff(group, &playback).await?;
+            if finalized == Some(found.stream) {
+                tracing::info!(group, ?control, "a control for a Handoff ended by Takeover");
+                return Err(ApiError::NoHandoff);
+            }
             let duration = told_length(&playback);
             let position = playback.position.map(|position| position.as_secs_f64());
             let asked = match control {
@@ -1847,24 +1855,27 @@ impl<S: Store> Controls<S> {
     /// Handoff's starter, with its key ([`Controls::write_progress`]), within `time` in all:
     /// reading the Group, checking the key (on that stream also the Item's length, if neither
     /// the Group nor its supervisor (`known`) tells it), writing. Nothing is written once the
-    /// supervisor's Finished is settled (written, or its tries ran out and it was logged as
-    /// lost) or its Takeover's final Progress was attempted. A Group playing or paused on that
-    /// stream supplies its current position; a stopped one may tell 0 there. A Group on any
-    /// other source ([`foreign_source`]), or one whose regroup the supervisor confirmed and
-    /// that is stopped short on that stream, gets the supervisor's pending Finished or cached
-    /// reliable old-stream position instead (never marked Finished by Audiobookshelf itself),
-    /// never the foreign source's. A Group stopped on that stream after playing to the end of
-    /// the Item gets Progress at the end written Finished: the supervisor's pending Finished
-    /// write, or, when it hadn't found the Group stopped yet, one by the supervisor's rule on
-    /// what it last saw of the Group ([`supervise::Replaced::finished_at_stop`], timed on
-    /// `clock`). A Group stopped there short of the end, or not read often enough near it to
-    /// tell, gets nothing written, unless regrouped. With no `time` at all, nothing is tried.
-    /// Anything else, a failure or running out of time is logged and otherwise left alone. A
-    /// Finished write left unmade is logged as an error when the write doesn't land or the
-    /// key is revoked instead; a pending one (`known.finished`) also when there is no `time`,
-    /// the Group doesn't tell what it plays, or it tells no position playing or paused on that
-    /// stream; a Group playing or paused on that stream, telling a position, gets that
-    /// position written instead, with no such error.
+    /// supervisor's final Progress is settled (Finished written or its tries run out and
+    /// logged as lost, or Takeover's final Progress attempted). A Group playing or paused on
+    /// that stream supplies its current position; a stopped one may tell 0 there. Takeover, a
+    /// regroup the supervisor confirmed for this exact stream or a Group on any other source
+    /// ([`foreign_source`]), gets the supervisor's pending Finished, else the position the
+    /// Group reliably tells on that stream, else the supervisor's cached reliable old-stream
+    /// position, never marked Finished by Audiobookshelf itself and never the foreign
+    /// source's; after a confirmed regroup, the Group's read gets at most half of `time`, so
+    /// one that doesn't answer still leaves the write its time. Otherwise, a Group stopped on
+    /// that stream after playing to the end of the Item gets Progress at the end written
+    /// Finished: the supervisor's pending Finished write, or, when it hadn't found the Group
+    /// stopped yet, one by the supervisor's rule on what it last saw of the Group
+    /// ([`supervise::Replaced::finished_at_stop`], timed on `clock`). A Group stopped there
+    /// short of the end, or not read often enough near it to tell, gets nothing written. With
+    /// no `time` at all, nothing is tried. Anything else, a failure or running out of time is
+    /// logged and otherwise left alone. A Finished write left unmade is logged as an error
+    /// when the write doesn't land or the key is revoked instead; a pending one
+    /// (`known.finished`) also when there is no `time`, the Group doesn't tell what it plays,
+    /// or it tells no position playing or paused on that stream; a Group playing or paused on
+    /// that stream, telling a position, gets that position written instead, with no such
+    /// error.
     async fn write_replaced(
         &self,
         group: &str,
@@ -1889,10 +1900,10 @@ impl<S: Store> Controls<S> {
                 );
             }
         };
-        if known.finish_settled {
+        if known.settled {
             tracing::info!(
                 group,
-                reason = "its Finished is already settled",
+                reason = "its final Progress is already settled",
                 "{not_written}"
             );
             return;
@@ -1905,25 +1916,31 @@ impl<S: Store> Controls<S> {
         let mut time = Budget(time);
         // Where the Group is when asked.
         let at = clock.now();
-        let Ok(playback) = self.playback(group, &mut time).await else {
-            tracing::info!(group, "{not_written}");
-            lost(known.finished, "the Group did not tell what it plays");
-            return;
+        // After a confirmed regroup, the read leaves at least half the time to the write.
+        let reserved = if known.regrouped {
+            time.0 - time.0 / 2
+        } else {
+            Duration::ZERO
         };
-        let on_stream = plays_stream(&playback, &replaced.stream);
-        let stopped = on_stream && playback.state == sonos::TransportState::Stopped;
-        let finished = stopped
-            .then(|| known.finished_at_stop(at, told_length(&playback)))
-            .flatten();
-        // Takeover evidence: a foreign source, or a regroup confirmed for this exact stream
-        // that left it loaded, stopped short. A replacement can hold the turn while Takeover
+        time.0 -= reserved;
+        let playback = self.playback(group, &mut time).await;
+        time.0 += reserved;
+        // Takeover evidence: a regroup confirmed for this exact stream, whatever the Group
+        // tells now, or a foreign source. A replacement can hold the turn while Takeover
         // checks identity; it owns the displaced Handoff's final write before stopping that
         // supervisor.
-        if foreign_source(&playback, &replaced.stream)
-            || (known.regrouped && stopped && finished.is_none())
+        if known.regrouped
+            || playback
+                .as_ref()
+                .is_ok_and(|playback| foreign_source(playback, &replaced.stream))
         {
+            let fresh = playback
+                .as_ref()
+                .ok()
+                .filter(|playback| plays_stream(playback, &replaced.stream))
+                .and_then(supervise::reliable_position);
             let update = known.finished.or_else(|| {
-                known.position.map(|position| {
+                fresh.or(known.position).map(|position| {
                     abs::ProgressUpdate::at(position.as_secs_f64(), known.length).never_finished()
                 })
             });
@@ -1947,6 +1964,16 @@ impl<S: Store> Controls<S> {
             }
             return;
         }
+        let Ok(playback) = playback else {
+            tracing::info!(group, "{not_written}");
+            lost(known.finished, "the Group did not tell what it plays");
+            return;
+        };
+        let on_stream = plays_stream(&playback, &replaced.stream);
+        let stopped = on_stream && playback.state == sonos::TransportState::Stopped;
+        let finished = stopped
+            .then(|| known.finished_at_stop(at, told_length(&playback)))
+            .flatten();
         if stopped {
             let Some(update) = finished else {
                 tracing::info!(

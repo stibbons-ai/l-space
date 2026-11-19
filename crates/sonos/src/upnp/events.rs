@@ -241,13 +241,16 @@ pub(super) async fn run(shared: Arc<Shared>, listen: SocketAddr, clock: Arc<dyn 
                 let (key, next) = match result.expect("subscription attempt exists") {
                     Ok(completed) => completed,
                     Err(error) => {
-                        let key = *running.iter()
+                        let (key, expires) = running.iter()
                             .find(|(_, (handle, _))| handle.id() == error.id())
-                            .expect("running subscription attempt").0;
+                            .map(|(key, (_, expires))| (*key, *expires))
+                            .expect("running subscription attempt");
                         if !error.is_cancelled() {
                             tracing::error!(service = key.1, "Sonos subscription attempt panicked; retrying");
                         }
-                        (key, Some(clock.now() + RETRY))
+                        // A preempted renewal retries within what is left of its live lease.
+                        let now = clock.now();
+                        (key, Some(now + retry_within(expires, now)))
                     }
                 };
                 running.remove(&key);
@@ -394,9 +397,7 @@ async fn subscribe(
             }
             let held = subscriptions.get(&(addr, path));
             let lease = if held.is_some() { "retained" } else { "absent" };
-            let retry = held
-                .and_then(|lease| lease.expires)
-                .map_or(RETRY, |expiry| RETRY.min((expiry - now) / 2));
+            let retry = retry_within(held.and_then(|lease| lease.expires), now);
             let reason = if invalid_sid {
                 "invalid SID"
             } else if expired {
@@ -416,6 +417,14 @@ async fn subscribe(
             Some(now + retry)
         }
     }
+}
+
+/// How soon to retry an attempt for a lease expiring at `expires`: within what is left of it
+/// while live (at most [`RETRY`]), so the retry can still renew it; at [`RETRY`] otherwise.
+fn retry_within(expires: Option<Instant>, now: Instant) -> Duration {
+    expires
+        .filter(|expires| *expires > now)
+        .map_or(RETRY, |expires| RETRY.min((expires - now) / 2))
 }
 
 #[cfg(test)]
