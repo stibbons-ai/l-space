@@ -330,3 +330,233 @@ async fn a_transient_renewal_failure_does_not_expire_a_short_lease() {
         "the original SID stopped delivering after one prompt 503"
     );
 }
+
+/// Long-lease peers: each endpoint's first request gets an 8 s lease under an SID naming the
+/// endpoint; its `SID` renewals are counted in `in_flight` and held until `release` turns
+/// true, then granted again and recorded in `renewed`.
+#[derive(Clone)]
+struct Held {
+    in_flight: Arc<AtomicUsize>,
+    release: tokio::sync::watch::Receiver<bool>,
+    renewed: Arc<Mutex<BTreeSet<String>>>,
+}
+
+async fn held(
+    State(mut held): State<Held>,
+    uri: Uri,
+    headers: HeaderMap,
+) -> (StatusCode, HeaderMap) {
+    let sid = format!("uuid:{}{}", headers["host"].to_str().unwrap(), uri.path());
+    if headers.contains_key("sid") {
+        held.in_flight.fetch_add(1, Ordering::SeqCst);
+        held.release.wait_for(|released| *released).await.unwrap();
+        held.renewed.lock().unwrap().insert(sid.clone());
+    }
+    let mut answer = HeaderMap::new();
+    answer.insert("sid", sid.parse().unwrap());
+    answer.insert("timeout", "Second-8".parse().unwrap());
+    (StatusCode::OK, answer)
+}
+
+/// 32 renewals of live 8 s leases fill every request slot; then 2 s leases fall due and
+/// preempt two of them, whichever. Once the long-lease publishers answer again, the preempted
+/// renewals must come within what is left of their leases (not after the generic retry,
+/// past their expiry), so every SID keeps delivering past the original grant.
+#[tokio::test]
+async fn preempted_live_renewals_retry_within_their_leases() {
+    let (release, released) = tokio::sync::watch::channel(false);
+    let state = Held {
+        in_flight: Arc::default(),
+        release: released,
+        renewed: Arc::default(),
+    };
+    let mut peers = vec![];
+    let mut servers = vec![];
+    for index in 1..=16 {
+        let router = Router::new().fallback(any(held)).with_state(state.clone());
+        let (address, server) = serve(router).await;
+        peers.push((format!("RINCON_FAKE{index:06}01400"), address));
+        servers.push(server);
+    }
+    let paths = [
+        "/MediaRenderer/AVTransport/Event",
+        "/ZoneGroupTopology/Event",
+    ];
+    let long: Vec<_> = peers
+        .iter()
+        .flat_map(|(_, address)| paths.map(|path| format!("uuid:{address}{path}")))
+        .collect();
+    let short: Vec<_> = paths
+        .iter()
+        .map(|path| format!("uuid:healthy-{}", path.replace('/', "-")))
+        .collect();
+    let advertised = Arc::new(Mutex::new(peers));
+    let (discovery, _ssdp) = ssdp(Arc::clone(&advertised)).await;
+    let search_clock = clock::ManualClock::new();
+    let lease_clock = clock::ManualClock::new();
+    let upnp = sonos::Upnp::start(discovery, Arc::new(search_clock.clone()));
+    let _events = upnp.events(
+        "127.0.0.1:3000".parse().unwrap(),
+        Arc::new(lease_clock.clone()),
+    );
+    let body = r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"/>"#;
+    let live = |sids: &[String], seq| {
+        sids.iter()
+            .all(|sid| upnp.notify(sid, seq, body) != Notification::UnknownSubscription)
+    };
+    until("the 32 long leases were not granted", || live(&long, 0)).await;
+    until("discovery never waited for its next search", || {
+        search_clock.sleepers() > 0
+    })
+    .await;
+    let publisher = Publisher::default();
+    let (early, _early) = serve(
+        Router::new()
+            .fallback(any(subscribe))
+            .with_state(publisher.clone()),
+    )
+    .await;
+    // t = 3.5 s: 2 s leases, renewed at 4.5 s, before the long ones expire at 8 s.
+    lease_clock.advance(Duration::from_millis(3500));
+    advertised
+        .lock()
+        .unwrap()
+        .push(("RINCON_FAKE00001701400".to_owned(), early));
+    search_clock.advance(sonos::REFRESH);
+    until("the short leases were not granted", || live(&short, 0)).await;
+    // t = 4 s: every long lease renews, held.
+    lease_clock.advance(Duration::from_millis(500));
+    until("32 live renewals did not fill the slots", || {
+        state.in_flight.load(Ordering::SeqCst) == 32
+    })
+    .await;
+    // t = 4.5 s: the short leases' renewals preempt two long ones.
+    lease_clock.advance(Duration::from_millis(500));
+    until(
+        "the short leases' renewals did not preempt live renewals",
+        || {
+            let requests = publisher.requests.lock().unwrap();
+            requests.iter().filter(|(_, renewal)| *renewal).count() == 2
+        },
+    )
+    .await;
+    release.send(true).unwrap();
+    // Time moves on in 100 ms steps, so the short leases keep renewing; first only up to just
+    // before the long leases' 8 s, so a preempted renewal retried after the generic 5 s (at
+    // 9.5 s) never comes.
+    let at = std::cell::Cell::new(Duration::from_millis(4500));
+    let step = |until: Duration| {
+        if at.get() < until {
+            lease_clock.advance(Duration::from_millis(100));
+            at.set(at.get() + Duration::from_millis(100));
+        }
+    };
+    until(
+        "preempted renewals did not retry within their leases",
+        || {
+            step(Duration::from_millis(7900));
+            state.renewed.lock().unwrap().len() == long.len()
+        },
+    )
+    .await;
+    // Past every original grant: the renewed leases still deliver.
+    until("time did not pass the original grants", || {
+        step(Duration::from_millis(8500));
+        at.get() >= Duration::from_millis(8500)
+    })
+    .await;
+    assert!(
+        live(&long, 1),
+        "a live renewal cancelled by the scheduler expired"
+    );
+    assert!(live(&short, 1), "the earlier leases were not kept");
+}
+
+/// A publisher answering a renewal with 412 (it forgot the SID, still live here) drops that
+/// SID: the next request is a fresh subscription with a callback, not another renewal with
+/// the rejected SID, and events flow through the new SID.
+#[tokio::test]
+async fn a_rejected_renewal_resubscribes_with_a_callback() {
+    const PATH: &str = "/MediaRenderer/AVTransport/Event";
+    // Each transport request's SID header and whether it had a CALLBACK, in order.
+    let requests = Arc::new(Mutex::new(Vec::<(Option<String>, bool)>::new()));
+    let seen = Arc::clone(&requests);
+    let (player, _player) = serve(Router::new().fallback(any(
+        move |uri: Uri, headers: HeaderMap| {
+            let seen = Arc::clone(&seen);
+            async move {
+                let renewal = headers
+                    .get("sid")
+                    .map(|sid| sid.to_str().unwrap().to_owned());
+                let mut answer = HeaderMap::new();
+                answer.insert("timeout", "Second-2".parse().unwrap());
+                if uri.path() != PATH {
+                    answer.insert("sid", "uuid:topology".parse().unwrap());
+                    return (StatusCode::OK, answer);
+                }
+                let mut seen = seen.lock().unwrap();
+                seen.push((renewal.clone(), headers.contains_key("callback")));
+                let renewals = seen.iter().filter(|(sid, _)| sid.is_some()).count();
+                if renewal.is_some() && renewals == 1 {
+                    return (StatusCode::PRECONDITION_FAILED, HeaderMap::new());
+                }
+                let fresh = seen.iter().filter(|(sid, _)| sid.is_none()).count();
+                let sid = renewal.unwrap_or_else(|| format!("uuid:transport-{fresh}"));
+                answer.insert("sid", sid.parse().unwrap());
+                (StatusCode::OK, answer)
+            }
+        },
+    )))
+    .await;
+    let advertised = vec![("RINCON_FAKE00000101400".to_owned(), player)];
+    let (discovery, _ssdp) = ssdp(Arc::new(Mutex::new(advertised))).await;
+    let upnp = Arc::new(sonos::Upnp::start(discovery, Arc::new(clock::SystemClock)));
+    let (listen, _callback) = serve(
+        Router::new()
+            .fallback(any(callback))
+            .with_state(Arc::clone(&upnp)),
+    )
+    .await;
+    let lease_clock = clock::ManualClock::new();
+    let mut events = upnp.events(listen, Arc::new(lease_clock.clone()));
+    let body = r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"/>"#;
+    let (rejected, fresh) = ("uuid:transport-1", "uuid:transport-2");
+    until("no fresh subscription after the rejected renewal", || {
+        // Time moves in small steps, so each retry comes due in turn.
+        lease_clock.advance(Duration::from_millis(100));
+        upnp.notify(fresh, 0, body) != Notification::UnknownSubscription
+    })
+    .await;
+    let requests = requests.lock().unwrap().clone();
+    let rejection = requests
+        .iter()
+        .position(|(sid, _)| sid.as_deref() == Some(rejected))
+        .expect("the first lease was renewed");
+    assert!(
+        requests[rejection + 1..]
+            .iter()
+            .all(|(sid, _)| sid.as_deref() != Some(rejected)),
+        "the rejected SID was renewed again"
+    );
+    assert!(
+        requests[rejection + 1..]
+            .iter()
+            .any(|(sid, callback)| sid.is_none() && *callback),
+        "no fresh subscription with a callback"
+    );
+    assert_eq!(
+        upnp.notify(rejected, 1, body),
+        Notification::UnknownSubscription
+    );
+    events.borrow_and_update();
+    let response = reqwest::Client::new()
+        .request(reqwest::Method::from_bytes(b"NOTIFY").unwrap(), format!("http://{listen}/sonos/events"))
+        .header("sid", fresh)
+        .body(r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><ZoneGroupState>change</ZoneGroupState></e:property></e:propertyset>"#)
+        .send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    tokio::time::timeout(Duration::from_secs(1), events.changed())
+        .await
+        .unwrap()
+        .unwrap();
+}
