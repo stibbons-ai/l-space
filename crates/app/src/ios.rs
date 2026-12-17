@@ -881,8 +881,10 @@ mod tests {
         assert_eq!(rate(), Some(1.5), "at start");
         halt();
         assert_eq!(rate(), Some(0.0), "paused");
+        apply_speed(Speed::X2);
+        assert_eq!(rate(), Some(0.0), "speed chosen while paused");
         resume();
-        assert_eq!(rate(), Some(1.5), "on resume");
+        assert_eq!(rate(), Some(2.0), "on resume after a paused choice");
     }
 
     #[test]
