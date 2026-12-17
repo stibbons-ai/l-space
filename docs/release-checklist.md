@@ -78,7 +78,7 @@ Kind one pauses at the end of the current chapter (audiobook) or episode (podcas
 - [ ] The lock-screen controls work, and Progress follows them on the Library Server.
 - [ ] Right after the start and after each skip, the lock screen's elapsed time shows the new position (not the old one, nor 0:00), and keeps counting from there.
 - [ ] Pause or Stop within a second of "Play on this phone" keeps the Progress: the Library Server holds where it started, not 0.
-- [ ] At 1.0× (the Item's Playback speed in Now playing), 30 seconds after "Play on this phone" of an Item with Progress, the Library Server holds the start plus about 30 seconds (not about 30).
+- [ ] Set Playback speed to 1.0× in Now playing for the podcast or audiobook Library. Then, 30 seconds after "Play on this phone" of an Item with Progress, the Library Server holds the start plus about 30 seconds (not about 30).
 - [ ] The call pauses playback, and it resumes when the call ends.
 - [ ] Playback moves to the AirPlay speaker and back without restarting the Item or losing its position.
 - [ ] Bluetooth headphones play it; taking them off pauses it, and Progress shows where.
@@ -93,7 +93,7 @@ Kind one pauses at the end of the current chapter (audiobook) or episode (podcas
 5. Receive a phone call; end it.
 6. Unlock and open Now playing.
 7. Over mobile data, "Play on this phone" an Item with Progress and choose 2.0× right away, within a second; then 30 seconds forward and choose 1.25× right away; then pause, 30 seconds forward and choose 1.5× right away. Lock the phone after each and look at the lock screen. Repeat if the seek has already settled before you change speed.
-8. After the checks, restore 1.0× for the Item.
+8. After the checks, restore 1.0× in Now playing for each podcast or audiobook Library whose speed you changed.
 
 - [ ] While playing, the elapsed time advances about 30 seconds in those 20 seconds (1.5 seconds of the Item per second). Pause and check that Progress on the Library Server matches the paused position.
 - [ ] While paused, the elapsed time stands still.
