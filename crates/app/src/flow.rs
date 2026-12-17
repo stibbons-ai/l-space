@@ -885,8 +885,16 @@ impl App {
             return;
         };
         self.stored.set_speed(key, speed);
-        if let Some(notice) = self.save().await {
-            self.set_notice(notice);
+        match self.save().await {
+            Some(notice) => self.set_notice(notice),
+            // Everything is saved now, so an earlier failure no longer matters.
+            None => {
+                if let Some(notice) = self.screen.notice_mut()
+                    && matches!(notice, Some(Notice::StorageSave | Notice::LogoutNotSaved))
+                {
+                    *notice = None;
+                }
+            }
         }
     }
 

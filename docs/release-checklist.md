@@ -78,7 +78,7 @@ Kind one pauses at the end of the current chapter (audiobook) or episode (podcas
 - [ ] The lock-screen controls work, and Progress follows them on the Library Server.
 - [ ] Right after the start and after each skip, the lock screen's elapsed time shows the new position (not the old one, nor 0:00), and keeps counting from there.
 - [ ] Pause or Stop within a second of "Play on this phone" keeps the Progress: the Library Server holds where it started, not 0.
-- [ ] Set Playback speed to 1.0× in Now playing for the podcast or audiobook Library. Then, 30 seconds after "Play on this phone" of an Item with Progress, the Library Server holds the start plus about 30 seconds (not about 30).
+- [ ] Before the check, play an Item of the podcast or audiobook Library and set Playback speed to 1.0× in Now playing. Then play an Item of it with Progress on this phone: 30 seconds after "Play on this phone", the Library Server holds the start plus about 30 seconds (not about 30).
 - [ ] The call pauses playback, and it resumes when the call ends.
 - [ ] Playback moves to the AirPlay speaker and back without restarting the Item or losing its position.
 - [ ] Bluetooth headphones play it; taking them off pauses it, and Progress shows where.

@@ -4696,6 +4696,47 @@ fn a_local_speed_is_kept_per_podcast_and_audiobook_library_on_its_library_server
     });
 }
 
+/// A speed that couldn't be saved still plays, says so on Now playing and is gone at a launch
+/// from what the device then held; the next speed that saves clears that notice and is kept.
+#[test]
+fn a_local_speed_that_could_not_be_saved_says_so_until_one_is() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let device = Device::new();
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let seeded = abs.seeded();
+        let Phone {
+            mut app, player, ..
+        } = on_episode_with_player(&device, &bridge, abs.base_url(), &user, &clock, &abs, 0).await;
+        app.play_on_phone().await;
+
+        device.fail_saves.store(true, Ordering::SeqCst);
+        app.set_local_speed(Speed::X1_5).await;
+        assert_eq!(player.speed(), Speed::X1_5);
+        assert_eq!(app.now_playing_notice(), Some(Notice::StorageSave));
+        // What a relaunch now would find, launched once this App is done: Apps in one process
+        // share the Bridge URL and headers.
+        let before = Device::new();
+        std::fs::copy(device.path(), before.path()).unwrap();
+        device.fail_saves.store(false, Ordering::SeqCst);
+
+        app.set_local_speed(Speed::X2).await;
+        assert_eq!(player.speed(), Speed::X2);
+        assert_eq!(app.now_playing_notice(), None);
+        app.stop_local().await;
+        drop((app, player));
+
+        let Phone { mut app, .. } = before.launch_playing(&clock).await;
+        assert_eq!(plays_at(&mut app, &seeded.episode(2)).await, Speed::Normal);
+        app.stop_local().await;
+        drop(app);
+        let Phone { mut app, .. } = device.launch_playing(&clock).await;
+        assert_eq!(plays_at(&mut app, &seeded.episode(2)).await, Speed::X2);
+        app.stop_local().await;
+    });
+}
+
 /// A proxy in front of `abs` that holds every Progress write while the flag it returns is set,
 /// and its log.
 fn progress_stalling_proxy(abs: &Audiobookshelf) -> (String, ProxyLog, Arc<AtomicBool>) {
