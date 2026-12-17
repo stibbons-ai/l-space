@@ -1306,6 +1306,12 @@ async fn a_group_that_refuses_or_does_not_answer_the_seek_keeps_no_handoff() {
     assert_eq!(groups, [setup.kitchen.uuid(), setup.office.uuid()]);
 }
 
+/// A resolve just past the 6 of the start's 14 seconds after which the Group's 4 to play and
+/// 4 to seek no longer fit. The delay counts against the Library Server client's 10 seconds
+/// per request, so keeping it this low leaves the real Audiobookshelf the most time to answer
+/// on a loaded host (it took over 2.5 seconds under a parallel build).
+const SLOW_RESOLVE: Duration = Duration::from_millis(6100);
+
 #[tokio::test]
 async fn a_start_left_too_little_time_to_seek_sends_nothing() {
     let abs = Audiobookshelf::shared();
@@ -1316,9 +1322,9 @@ async fn a_start_left_too_little_time_to_seek_sends_nothing() {
     setup
         .set_progress(&setup.user, &episode, 754.6, false)
         .await;
-    // Resolving takes about 7.5 of the start's 14 seconds: less than the Group's 4 to play
-    // and 4 to seek are left.
-    forwarder.delay_by(Duration::from_millis(7500)).await;
+    // Resolving takes over 6 of the start's 14 seconds: less than the Group's 4 to play and
+    // 4 to seek are left.
+    forwarder.delay_by(SLOW_RESOLVE).await;
 
     let start = Instant::now();
     assert_eq!(
@@ -1329,7 +1335,7 @@ async fn a_start_left_too_little_time_to_seek_sends_nothing() {
     let elapsed = start.elapsed();
     // It waited for the slow Library Server, then answered within the App's 15 seconds.
     assert!(
-        Duration::from_millis(7500) <= elapsed && elapsed < Duration::from_secs(15),
+        SLOW_RESOLVE <= elapsed && elapsed < Duration::from_secs(15),
         "{elapsed:?}"
     );
 
@@ -1348,16 +1354,19 @@ async fn a_start_at_0_after_a_slow_resolve_still_has_time_to_play() {
     let setup = setup_on(Arc::clone(&abs), &forwarder.url()).await;
     let api = setup.bridge.api();
     let episode = setup.episode(0);
-    // Resolving takes about 7.5 of the start's 14 seconds: a start without Progress sends no
-    // seek, so the Group's 4 to play are still left.
-    forwarder.delay_by(Duration::from_millis(7500)).await;
+    // Resolving takes over 6 of the start's 14 seconds, too long to also seek: a start
+    // without Progress sends no seek, so the Group's 4 to play are still left.
+    forwarder.delay_by(SLOW_RESOLVE).await;
 
     let start = Instant::now();
     let handoff = api
         .start_handoff(&setup.session, &episode, setup.kitchen.uuid())
         .await;
     let elapsed = start.elapsed();
-    assert!(elapsed < Duration::from_secs(15), "{elapsed:?}");
+    assert!(
+        SLOW_RESOLVE <= elapsed && elapsed < Duration::from_secs(15),
+        "{elapsed:?}"
+    );
 
     assert_eq!(handoff.item, episode);
     assert!(called(&setup.household, &setup.kitchen, SET_URI));
