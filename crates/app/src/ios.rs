@@ -730,6 +730,7 @@ fn apply_speed(speed: Speed) {
 mod tests {
     use std::cell::RefCell;
     use std::net::TcpListener;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
 
     use objc2::MainThreadMarker;
     use objc2::runtime::Bool;
@@ -746,6 +747,15 @@ mod tests {
     thread_local! {
         /// Seeks asked of AVPlayer, held unsubmitted: where each goes, and its completion.
         pub(super) static HELD: RefCell<Vec<(f64, Landing)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Now Playing is one per process, unlike `MAIN` and `HELD`: a test that publishes to it
+    /// holds this throughout, so parallel tests don't overwrite each other's.
+    static NOW_PLAYING: Mutex<()> = Mutex::new(());
+
+    /// Takes Now Playing for this test, even after another test panicked holding it.
+    fn own_now_playing() -> MutexGuard<'static, ()> {
+        NOW_PLAYING.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Where the held seeks go.
@@ -779,6 +789,7 @@ mod tests {
 
     #[test]
     fn a_speed_change_while_a_seek_is_on_its_way_keeps_the_seeks_position() {
+        let _now_playing = own_now_playing();
         // A stream that never answers: the item never gets ready, so AVPlayer tells 0, and seeks
         // are held, so none moves it: its time is never a seek's.
         let stream = TcpListener::bind("127.0.0.1:0").expect("a port");
@@ -844,6 +855,7 @@ mod tests {
 
     #[test]
     fn avplayer_plays_at_the_selected_speed_at_start_and_on_resume() {
+        let _now_playing = own_now_playing();
         // A stream that never answers: nothing moves on its own.
         let stream = TcpListener::bind("127.0.0.1:0").expect("a port");
         let (events, _received) = mpsc::unbounded_channel();
