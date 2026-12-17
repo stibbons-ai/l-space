@@ -26,7 +26,7 @@ use store::{ActiveHandoff, ActiveLocal, GroupHandoff, HandoffFile, LibraryUser, 
 use crate::browse;
 use crate::config::{LibraryServerConfig, LibraryServerUrl};
 use crate::stream::{self, StreamToken};
-use item_files::{ItemFiles, ItemPlayback, playable_files};
+use item_files::{FileSeek, ItemFiles, ItemPlayback, playable_files};
 use supervise::Supervisors;
 
 /// How many more Items in progress than the user has Progress records the Bridge asks the
@@ -832,10 +832,11 @@ impl<S: Store> AppApi<S> {
                             .await
                             .ok_or(sonos::Error::GroupFailed)??;
                     }
-                    let left = time.0;
-                    time.spend(sonos.seek(&handoff.group, track, to.within, left))
-                        .await
-                        .ok_or(sonos::Error::GroupFailed)??;
+                    let to = FileSeek {
+                        track,
+                        within: to.within,
+                    };
+                    seek_file(sonos.as_ref(), &handoff.group, &item_files, to, &mut time).await?;
                     if track.is_some() {
                         time.spend(sonos.resume(&handoff.group))
                             .await
@@ -1480,8 +1481,8 @@ fn too_little_time(
 
 /// Where a start has the Group begin in the whole Item: 0 when asked to play `from_start`, or
 /// when `progress` (the starting user's own) is absent, Finished, negative (or not a time at
-/// all), or when its whole seconds lie at or past the Item's end (`duration`, in seconds,
-/// when known); else its exact `current_time`, so a fraction past a file boundary selects the
+/// all), or when it lies exactly at or past the Item's end (`duration`, in seconds, when
+/// known); else its exact `current_time`, so a fraction past a file boundary selects the
 /// later file ([`ItemFiles::start_at`] drops the fraction only within that file).
 fn start_position(
     progress: Option<&Progress>,
@@ -1489,16 +1490,13 @@ fn start_position(
     duration: Option<f64>,
 ) -> Duration {
     match progress {
-        Some(progress) if !from_start && !progress.finished => {
+        Some(progress) if !from_start && !progress.finished => match duration {
+            // Exact, before any file is chosen or rounded: a Group may refuse a seek past its
+            // track (sonos-fake does; unverified on hardware), or stop at once at its end.
+            Some(duration) if progress.current_time >= duration => Duration::ZERO,
             // Negative, not finite or beyond `Duration`: starts at 0.
-            let position = Duration::try_from_secs_f64(progress.current_time).unwrap_or_default();
-            match duration {
-                // A Group may refuse a seek past its track (sonos-fake does; unverified on
-                // hardware).
-                Some(duration) if position.as_secs() as f64 >= duration => Duration::ZERO,
-                _ => position,
-            }
-        }
+            _ => Duration::try_from_secs_f64(progress.current_time).unwrap_or_default(),
+        },
         _ => Duration::ZERO,
     }
 }
@@ -1719,10 +1717,16 @@ impl<S: Store> Controls<S> {
     /// nothing written. Chapters move as `domain::Chapters` says; a next chapter in the last
     /// chapter sends the Group nothing and writes nothing, answering with where it is.
     /// A file seek on a playing Group pauses it first and plays on after, all in the control's
-    /// one Group budget, so no file ends between selecting the file and the time in it.
-    /// A failed seek ends the Handoff and pauses only if file selection was acknowledged
-    /// or may have acted, or the Group did not confirm playing on after it; a refusal before
-    /// selection (the pause's included) leaves the Handoff and Progress alone.
+    /// one Group budget, so no file ends between selecting the file and the time in it; one on
+    /// a Group whose transport is unsettled (transitioning, or a state the Bridge doesn't
+    /// know), which might start or move on unpaused, is refused before anything is sent
+    /// ([`ApiError::GroupFailed`]). The selected file is confirmed before the time in it
+    /// ([`seek_file`]). A failed seek ends the Handoff and pauses if file selection may have
+    /// acted, or was not confirmed as the target file; a refusal before selection (the
+    /// pause's included) leaves the Handoff and Progress alone. A seek confirmed at its
+    /// target whose Group then doesn't confirm playing on keeps the Handoff, paused there,
+    /// and writes nothing; what the supervisor saw before the seek is forgotten
+    /// ([`Supervisors::moved`]).
     async fn skip(
         &self,
         group: &str,
@@ -1808,6 +1812,20 @@ impl<S: Store> Controls<S> {
         };
         let to = files.seek(target);
         let control = Control::Skip(skip);
+        if to.track.is_some()
+            && matches!(
+                playback.state,
+                sonos::TransportState::Transitioning | sonos::TransportState::Unknown
+            )
+        {
+            tracing::info!(
+                group,
+                ?control,
+                state = ?playback.state,
+                "a file seek refused: the Group's transport is unsettled"
+            );
+            return Err(ApiError::GroupFailed);
+        }
         // Persist uncertainty before any device change. Cleanup deletion can fail, and a crash
         // must not turn a half-finished seek back into trusted Progress.
         if to.track.is_some()
@@ -1834,14 +1852,11 @@ impl<S: Store> Controls<S> {
         let mut sought = match paused {
             Err(error) => Err(error),
             Ok(()) => {
-                // The seek owns this remaining deadline so it can report whether TRACK_NR
-                // acted, even on a timeout. An outer timeout would erase that information.
-                let started = tokio::time::Instant::now();
-                let sought = self
-                    .sonos
-                    .seek(group, to.track, to.within, group_time.0)
-                    .await;
-                group_time.0 = group_time.0.saturating_sub(started.elapsed());
+                let sought =
+                    seek_file(self.sonos.as_ref(), group, files, to, &mut group_time).await;
+                if sought.is_ok() {
+                    supervisors.moved(group);
+                }
                 if freeze && sought != Err(sonos::Error::SeekMayHaveMoved) {
                     let resumed = group_time.spend(self.sonos.resume(group)).await;
                     // A confirmed seek left the Group paused at its target: certain, so the
@@ -2532,6 +2547,45 @@ impl Budget {
     }
 }
 
+/// Has Group `group` go to `to` in the Handoff's `files` within `time`. A file selection is
+/// confirmed before the time seek: the Group must then tell that very file of the Handoff
+/// (its URL, not merely its queue number), so a queue edited outside the App (reordered, say)
+/// can't send the seek into another file. Once a selection was sent, any failure, or a Group
+/// not telling that file, is [`sonos::Error::SeekMayHaveMoved`]. An edit between that read and
+/// the time seek still goes unnoticed: Sonos has no conditional seek.
+async fn seek_file(
+    sonos: &dyn Sonos,
+    group: &str,
+    files: &ItemFiles,
+    to: FileSeek,
+    time: &mut Budget,
+) -> Result<(), sonos::Error> {
+    // Each call owns what is left of the deadline, so it can tell whether a selection may
+    // have acted even on a timeout; an outer timeout would erase that.
+    if let Some(track) = to.track {
+        let started = tokio::time::Instant::now();
+        let selected = sonos.select(group, track, time.0).await;
+        time.0 = time.0.saturating_sub(started.elapsed());
+        selected?;
+        let read = time.spend(sonos.playback(group)).await;
+        if !matches!(&read, Some(Ok(read)) if files.playing(read) == Some(track)) {
+            tracing::warn!(
+                group,
+                file = track,
+                "a Group did not confirm the file of the Handoff it was told to select"
+            );
+            return Err(sonos::Error::SeekMayHaveMoved);
+        }
+    }
+    let started = tokio::time::Instant::now();
+    let sought = sonos.seek(group, to.within, time.0).await;
+    time.0 = time.0.saturating_sub(started.elapsed());
+    match (sought, to.track) {
+        (Err(_), Some(_)) => Err(sonos::Error::SeekMayHaveMoved),
+        (sought, _) => sought,
+    }
+}
+
 /// The least time left for a whole Progress write to be sent at all, twice this when it
 /// clears Finished first (two requests); with less, it couldn't be confirmed, so it isn't
 /// sent. It bounds the whole write, not each of its requests.
@@ -3155,9 +3209,11 @@ mod tests {
             (progress(f64::NAN, false), false, None, secs(0)),
             (progress(f64::INFINITY, false), false, None, secs(0)),
             (progress(f64::MAX, false), false, None, secs(0)),
-            // Whole seconds within the Item's length; at or past its end.
-            (progress(754.6, false), false, Some(754.3), exact(754.6)),
+            // Exactly within the Item's length; at or past its end, fractions included.
+            (progress(754.6, false), false, Some(754.3), secs(0)),
             (progress(754.6, false), false, Some(754.0), secs(0)),
+            (progress(90.12, false), false, Some(90.12), secs(0)),
+            (progress(90.11, false), false, Some(90.12), exact(90.11)),
             (progress(900.0, false), false, Some(754.3), secs(0)),
             (progress(754.6, false), false, Some(f64::NAN), exact(754.6)),
         ];

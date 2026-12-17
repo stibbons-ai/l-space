@@ -43,9 +43,11 @@
 //! before, without it (and so on something else, logged). After the last failure the Handoff
 //! ends all the same (logged as an error, the Finished lost). A key revoked meanwhile ends it
 //! same rule. A control that leaves the Group playing drops what is left of the end at once,
-//! under the Group's turn ([`Supervisors::seen`]), and a visit acts only on what is left of it
-//! once it holds the turn. A start replacing a Handoff whose Finished write is still pending
-//! makes that write itself; one replacing a Handoff whose Group stopped on its stream since
+//! under the Group's turn ([`Supervisors::seen`]), as does a seek confirmed at its target,
+//! which also forgets the Group's last sighting playing, even if the control then fails
+//! ([`Supervisors::moved`]); a visit acts only on what is left of it once it holds the turn.
+//! A start replacing a Handoff whose Finished write is still pending makes that write
+//! itself; one replacing a Handoff whose Group stopped on its stream since
 //! the supervisor last read it judges by the same rule, on what the supervisor last saw,
 //! whether it was played to its end ([`Supervisors::replaced`]).
 
@@ -352,6 +354,21 @@ impl<S: Store> Supervisors<S> {
             }
             drop(known);
             running.seen.send_replace(());
+        }
+    }
+
+    /// Tells the supervisor of Group `group`'s Handoff, if any, that a seek just moved the
+    /// Group, holding the Group's turn: what was seen of it before no longer tells where it is
+    /// nor whether it played to the end, so it counts as not seen playing, and what was left of
+    /// the end is dropped (logged), until a visit or control sees it again.
+    pub(super) fn moved(&self, group: &str) {
+        if let Some(running) = self.lock().get(group) {
+            let mut known = lock(&running.known);
+            known.last = Seen {
+                at: self.clock.now(),
+                playing: None,
+            };
+            drop_ending(&mut known, &running.handoff, "a seek moved the Group");
         }
     }
 

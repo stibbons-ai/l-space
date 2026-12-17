@@ -531,8 +531,10 @@ pub enum ApiError {
     /// refused, or didn't answer in time (the Group may then have acted all the same), or it
     /// was busy with another start or control on it, or a start left too little time, and
     /// nothing was sent.
-    /// A failed skip that may have selected a file ends its Handoff without writing Progress
-    /// and attempts to pause the Group. A refusal before file selection leaves it active.
+    /// A failed skip that may have selected a file, or whose Group did not then tell the
+    /// file selected, ends its Handoff without writing Progress and attempts to pause the
+    /// Group. A refusal before file selection (also of a skip to another file while the
+    /// Group's transport is transitioning or in an unknown state) leaves it active.
     #[error("group_failed")]
     GroupFailed,
     /// The Item can't be played on a Group by this Bridge yet: it has no audio file, one in a
@@ -830,9 +832,11 @@ pub async fn resume_group(group: String) -> Result<Playback, ApiError> {
 /// is revoked and the skip answers [`ApiError::NoHandoff`], or [`ApiError::Internal`] if
 /// storing the revoke failed. In each of these cases nothing is sent to the Group and nothing
 /// written.
-/// A refused or unconfirmed seek answers [`ApiError::GroupFailed`]. If file selection was
-/// acknowledged or may have acted, the Handoff ends without writing Progress and the Group
-/// is paused best-effort; a refusal before file selection leaves the Handoff active.
+/// A refused or unconfirmed seek answers [`ApiError::GroupFailed`], as does a skip to another
+/// file while the Group's transport is transitioning or in an unknown state, sending nothing.
+/// If file selection may have acted, or the Group did not then tell the selected file, the
+/// Handoff ends without writing Progress and the Group is paused best-effort; a refusal before
+/// file selection leaves the Handoff active.
 #[post(
     "/api/groups/skip",
     headers: dioxus_fullstack::HeaderMap,

@@ -809,6 +809,77 @@ async fn fractional_files_resume_at_and_skip_by_chapter_across_their_boundaries(
 }
 
 #[tokio::test]
+async fn a_book_saved_exactly_at_its_fractional_end_starts_again() {
+    // Audiobookshelf marks Progress within seconds of its own end Finished itself: the proxy
+    // gives "The Long Book" a short fractional length, far from that end.
+    let abs = Audiobookshelf::shared();
+    let proxy = LibraryProxy::to(abs.base_url()).await;
+    let lengths = [25.0, 10.0, 20.12];
+    proxy.set_file_lengths(&lengths);
+    let (household, _clock) = Household::with_manual_clock();
+    let [kitchen, office, bath] =
+        ["Kitchen", "Office", "Bath"].map(|name| household.add_player(name));
+    for player in [&kitchen, &office, &bath] {
+        household.set_queue_lengths(player, &lengths.map(Duration::from_secs_f64));
+    }
+    let url = proxy.url();
+    let bridge = TestBridge::start(&home_with_sonos_toml(&url, household.ssdp()));
+    let (alice, bob) = (abs.new_user().await, abs.new_user().await);
+    let api = bridge.api();
+    let alices = api.login(&url, &alice.api_key.key).await;
+    let bobs = api.login(&url, &bob.api_key.key).await;
+    let book = ItemId {
+        library_item: abs.seeded().long_book.clone(),
+        episode: None,
+    };
+    let end = api.item(&alices, &book.library_item, None).await.duration;
+    let end = end.unwrap();
+    assert!((end - 55.12).abs() < 1e-9, "{end}");
+    let at = |player: &PlayerId| {
+        (
+            household.track_number(player),
+            household.position(player),
+            household.transport_state(player),
+        )
+    };
+
+    // Just before the end: the last file, at its whole seconds, playing.
+    abs.set_item_progress(&alice, &book, end - 0.5, false).await;
+    api.start_handoff(&alices, &book, kitchen.uuid()).await;
+    assert_eq!(at(&kitchen), (Some(3), seconds(19), "PLAYING"));
+    let saved = abs.item_progress(&alice, &book).await;
+    assert_eq!(saved, Some((end - 0.5, false)));
+
+    // Exactly at the end, its whole seconds short of it: from the start again, not seeking
+    // to the last file's end.
+    abs.set_item_progress(&alice, &book, end, false).await;
+    api.start_handoff(&alices, &book, office.uuid()).await;
+    assert_eq!(at(&office), (Some(1), Duration::ZERO, "PLAYING"));
+    assert_eq!(household.sought(&office), [Seek::new("TRACK_NR", "1")]);
+    assert_eq!(abs.item_progress(&alice, &book).await, Some((end, false)));
+
+    // The same when the start reads Progress again after waiting for the Group's turn,
+    // held by Bob's pause, slow to read where Bath is.
+    // (The proxy serves only books: Bob's own Handoff is of the book too.)
+    api.start_handoff_from_start(&bobs, &book, bath.uuid())
+        .await;
+    household.set_fault(&bath, sonos_fake::Fault::SlowPosition(seconds(1)));
+    let reads = household.asked(&bath, READ);
+    let (paused, ()) = tokio::join!(api.pause_group(&bobs, bath.uuid()), async {
+        eventually("the pause never read Bath", WITHIN, async || {
+            household.asked(&bath, READ) > reads
+        })
+        .await;
+        api.start_handoff(&alices, &book, bath.uuid()).await;
+    });
+    assert_eq!(paused.state, TransportState::Paused);
+    household.set_fault(&bath, sonos_fake::Fault::None);
+    assert_eq!(at(&bath), (Some(1), Duration::ZERO, "PLAYING"));
+    assert_eq!(api.handoffs(&alices).await.len(), 3);
+    assert_eq!(abs.item_progress(&alice, &book).await, Some((end, false)));
+}
+
+#[tokio::test]
 async fn a_chapter_skip_refuses_an_item_missing_from_a_successful_library_answer() {
     let abs = Audiobookshelf::shared();
     let proxy = LibraryProxy::to(abs.base_url()).await;
@@ -1279,11 +1350,11 @@ async fn a_file_seek_whose_play_is_refused_keeps_its_handoff_paused_at_its_targe
 async fn a_file_seek_whose_play_is_not_confirmed_in_time_keeps_its_handoff() {
     let setup = setup().await;
     setup.start(Some(3005.0)).await;
-    // Read, Pause, TRACK_NR and REL_TIME fit the control deadline; Play doesn't.
-    setup.household.set_fault(
-        &setup.kitchen,
-        sonos_fake::Fault::SlowTransport(Duration::from_millis(880)),
-    );
+    // Everything up to REL_TIME answers at once; Play answers only after the SOAP call's
+    // own time limit.
+    setup
+        .household
+        .set_fault(&setup.kitchen, sonos_fake::Fault::SlowPlay(seconds(5)));
     let api = setup.bridge.api();
     let before = api.handoffs(&setup.bobs).await;
     assert_eq!(
@@ -1306,6 +1377,222 @@ async fn a_file_seek_whose_play_is_not_confirmed_in_time_keeps_its_handoff() {
     setup.advance(30).await;
     setup.wait_for_progress((3020.0, false)).await;
     assert_eq!(api.handoffs(&setup.bobs).await, before);
+}
+
+#[tokio::test]
+async fn a_confirmed_seek_whose_play_is_refused_cannot_finish_the_book_on_replacement() {
+    let setup = setup().await;
+    // One second before the end, then back 15 to 104 s into the last file.
+    setup.start(Some(4319.0)).await;
+    setup
+        .household
+        .set_fault(&setup.kitchen, sonos_fake::Fault::RefusePlay);
+    let api = setup.bridge.api();
+    assert_eq!(
+        api.control_error(
+            &setup.bobs,
+            setup.kitchen.uuid(),
+            GroupControl::Skip(Skip::Back15)
+        )
+        .await,
+        (StatusCode::BAD_GATEWAY, ApiError::GroupFailed)
+    );
+    assert_eq!(setup.track(), (Some(3), seconds(104)));
+    assert_eq!(
+        setup.household.transport_state(&setup.kitchen),
+        "PAUSED_PLAYBACK"
+    );
+    setup
+        .household
+        .set_fault(&setup.kitchen, sonos_fake::Fault::None);
+    // Stopped outside the App, then replaced: the sighting at 4319 s from before the seek
+    // must not count as played to the end.
+    setup.household.stop(&setup.kitchen);
+    let episode = setup.abs.seeded().episode(0);
+    api.start_handoff(&setup.bobs, &episode, setup.kitchen.uuid())
+        .await;
+    assert_eq!(api.handoffs(&setup.bobs).await[0].item, episode);
+    assert_eq!(setup.progress().await, Some((4319.0, false)));
+    assert_eq!(
+        setup.abs.item_progress(&setup.bob, &setup.book()).await,
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_file_seek_on_an_unsettled_group_is_refused_before_anything_is_sent() {
+    for state in ["TRANSITIONING", "SOMETHING_ELSE"] {
+        let setup = setup().await;
+        setup.start(Some(3005.0)).await;
+        setup.household.set_transport_state(&setup.kitchen, state);
+        let api = setup.bridge.api();
+        let before = api.handoffs(&setup.bobs).await;
+        let controls = setup.household.actions_of(&setup.kitchen).len();
+        assert_eq!(
+            api.control_error(
+                &setup.bobs,
+                setup.kitchen.uuid(),
+                GroupControl::Skip(Skip::Back15)
+            )
+            .await,
+            (StatusCode::BAD_GATEWAY, ApiError::GroupFailed),
+            "{state}"
+        );
+        // Only its playback was read: no Pause, Seek or Play.
+        let sent: Vec<_> = setup.household.actions_of(&setup.kitchen)[controls..]
+            .iter()
+            .filter(|action| action.starts_with("AVTransport#"))
+            .filter(|action| ![READ, READ_POSITION].contains(&action.as_str()))
+            .cloned()
+            .collect();
+        assert_eq!(sent, Vec::<String>::new(), "{state}");
+        assert_eq!(setup.track(), (Some(2), seconds(605)), "{state}");
+        assert_eq!(api.handoffs(&setup.bobs).await, before, "{state}");
+        assert_eq!(setup.progress().await, Some((3005.0, false)), "{state}");
+    }
+}
+
+#[tokio::test]
+async fn a_file_seek_into_a_reordered_queue_stops_before_the_wrong_file() {
+    let setup = setup().await;
+    setup.start(Some(2390.0)).await;
+    // Reordered in the Sonos app to files 1, 3, 2; the first still plays.
+    setup.household.reorder_queue(&setup.kitchen, &[0, 2, 1]);
+    let queue = setup.household.queue(&setup.kitchen);
+    let sought = setup.household.sought(&setup.kitchen).len();
+    let plays = setup.household.asked(&setup.kitchen, "AVTransport#Play");
+    let api = setup.bridge.api();
+    assert_eq!(
+        api.control_error(
+            &setup.bobs,
+            setup.kitchen.uuid(),
+            GroupControl::Skip(Skip::Forward30)
+        )
+        .await,
+        (StatusCode::BAD_GATEWAY, ApiError::GroupFailed)
+    );
+    // Its second place selected the third file, and nothing went into it.
+    assert_eq!(
+        setup.household.sought(&setup.kitchen)[sought..],
+        [Seek::new("TRACK_NR", "2")]
+    );
+    assert_eq!(setup.household.uri(&setup.kitchen), Some(queue[1].clone()));
+    assert_eq!(setup.track(), (Some(2), Duration::ZERO));
+    let paused = async || setup.household.transport_state(&setup.kitchen) == "PAUSED_PLAYBACK";
+    eventually("the unconfirmed seek was not paused", WITHIN, paused).await;
+    assert_eq!(
+        setup.household.asked(&setup.kitchen, "AVTransport#Play"),
+        plays
+    );
+    assert_eq!(api.handoffs(&setup.bobs).await, []);
+    setup.advance(31).await;
+    assert_eq!(setup.progress().await, Some((2390.0, false)));
+}
+
+#[tokio::test]
+async fn a_file_selection_the_group_does_not_confirm_goes_no_further() {
+    let setup = setup().await;
+    setup.start(Some(2390.0)).await;
+    setup.household.set_fault(
+        &setup.kitchen,
+        sonos_fake::Fault::SlowTransport(Duration::from_millis(300)),
+    );
+    let sought = setup.household.sought(&setup.kitchen).len();
+    let api = setup.bridge.api();
+    let (error, ()) = tokio::join!(
+        api.control_error(
+            &setup.bobs,
+            setup.kitchen.uuid(),
+            GroupControl::Skip(Skip::Forward30)
+        ),
+        async {
+            eventually("TRACK_NR never arrived", WITHIN, async || {
+                setup.household.sought(&setup.kitchen).len() > sought
+            })
+            .await;
+            // The selection still acts; the read confirming it fails.
+            setup
+                .household
+                .set_fault(&setup.kitchen, sonos_fake::Fault::FailTransportInfo);
+        }
+    );
+    assert_eq!(error, (StatusCode::BAD_GATEWAY, ApiError::GroupFailed));
+    assert_eq!(
+        setup.household.sought(&setup.kitchen)[sought..],
+        [Seek::new("TRACK_NR", "2")]
+    );
+    let paused = async || setup.household.transport_state(&setup.kitchen) == "PAUSED_PLAYBACK";
+    eventually("the unconfirmed seek was not paused", WITHIN, paused).await;
+    assert_eq!(setup.track(), (Some(2), Duration::ZERO));
+    assert_eq!(api.handoffs(&setup.bobs).await, []);
+    setup.advance(31).await;
+    assert_eq!(setup.progress().await, Some((2390.0, false)));
+}
+
+#[tokio::test]
+async fn a_file_seek_whose_trust_cannot_be_restored_ends_its_handoff() {
+    let setup = setup().await;
+    setup.start(Some(2395.0)).await;
+    let db = rusqlite::Connection::open(setup.bridge.database_path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_unmark BEFORE UPDATE OF seeking ON handoffs
+         WHEN NEW.seeking = 0
+         BEGIN SELECT RAISE(FAIL, 'injected unmark failure'); END;",
+    )
+    .unwrap();
+    let api = setup.bridge.api();
+    assert_eq!(
+        api.control_error(
+            &setup.bobs,
+            setup.kitchen.uuid(),
+            GroupControl::Skip(Skip::Forward30)
+        )
+        .await,
+        (StatusCode::BAD_GATEWAY, ApiError::GroupFailed)
+    );
+    // The seek itself landed, then was paused: never played on untrusted.
+    let paused = async || setup.household.transport_state(&setup.kitchen) == "PAUSED_PLAYBACK";
+    eventually("the untrusted seek was not paused", WITHIN, paused).await;
+    assert_eq!(setup.track(), (Some(2), seconds(25)));
+    assert_eq!(api.handoffs(&setup.bobs).await, []);
+    assert_eq!(
+        api.control_error(&setup.bobs, setup.kitchen.uuid(), GroupControl::Resume)
+            .await,
+        test_support::bridge::NO_HANDOFF,
+    );
+    setup.advance(31).await;
+    assert_eq!(setup.progress().await, Some((2395.0, false)));
+}
+
+#[tokio::test]
+async fn a_start_whose_trust_cannot_be_restored_fails_paused() {
+    let setup = setup().await;
+    let book = setup.book();
+    setup
+        .abs
+        .set_item_progress(&setup.alice, &book, 3000.0, false)
+        .await;
+    let db = rusqlite::Connection::open(setup.bridge.database_path()).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER refuse_unmark BEFORE UPDATE OF seeking ON handoffs
+         WHEN NEW.seeking = 0
+         BEGIN SELECT RAISE(FAIL, 'injected unmark failure'); END;",
+    )
+    .unwrap();
+    let api = setup.bridge.api();
+    assert_eq!(
+        api.start_handoff_error(&setup.alices, &book, setup.kitchen.uuid())
+            .await,
+        (StatusCode::BAD_GATEWAY, ApiError::GroupFailed),
+    );
+    // The Group played and went to the saved place, then was paused.
+    assert!(setup.household.asked(&setup.kitchen, "AVTransport#Play") > 0);
+    let paused = async || setup.household.transport_state(&setup.kitchen) == "PAUSED_PLAYBACK";
+    eventually("the untrusted start was not paused", WITHIN, paused).await;
+    assert_eq!(setup.track(), (Some(2), seconds(600)));
+    assert_eq!(api.handoffs(&setup.bobs).await, []);
+    setup.advance(31).await;
+    assert_eq!(setup.progress().await, Some((3000.0, false)));
 }
 
 #[tokio::test]

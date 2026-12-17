@@ -40,7 +40,7 @@ pub const MAX_VOLUME: u8 = 100;
 /// Every call on one Group acts on its coordinator as the topology read for that call names
 /// it: a Group the topology doesn't have is [`Error::UnknownGroup`]; a coordinator the
 /// searches didn't find, or that doesn't answer in time or refuses, is [`Error::GroupFailed`],
-/// except as [`Sonos::seek`] says when file selection may have acted.
+/// except as [`Sonos::select`] says when track selection may have acted.
 pub trait Sonos: std::fmt::Debug + Send + Sync + 'static {
     /// Every Group as the Sonos app shows it, by name. A household where a working search found
     /// no player has none.
@@ -65,16 +65,23 @@ pub trait Sonos: std::fmt::Debug + Send + Sync + 'static {
     /// Group `group` plays on from where it is, at normal speed.
     fn resume<'a>(&'a self, group: &'a str) -> BoxFuture<'a, Result<(), Error>>;
 
-    /// Group `group` goes to `position` into a track of its queue, in whole seconds (any
-    /// fraction is dropped), playing or paused as it was: into track `track` (0-based, in
-    /// queue order) when given, else into its current track.
-    /// Takes at most `time` (capped at [`CONTROL_TIMEOUT`]). A seek that selected its queue
-    /// track before failing at REL_TIME, or whose track selection was sent but not confirmed
-    /// or refused, is [`Error::SeekMayHaveMoved`].
+    /// Group `group` goes to the start of track `track` (0-based, in queue order) of its
+    /// queue, playing or paused as it was. Takes at most `time` (capped at
+    /// [`CONTROL_TIMEOUT`]). A selection sent but neither confirmed nor refused is
+    /// [`Error::SeekMayHaveMoved`].
+    fn select<'a>(
+        &'a self,
+        group: &'a str,
+        track: usize,
+        time: Duration,
+    ) -> BoxFuture<'a, Result<(), Error>>;
+
+    /// Group `group` goes to `position` into its current track, in whole seconds (any
+    /// fraction is dropped), playing or paused as it was. Takes at most `time` (capped at
+    /// [`CONTROL_TIMEOUT`]).
     fn seek<'a>(
         &'a self,
         group: &'a str,
-        track: Option<usize>,
         position: Duration,
         time: Duration,
     ) -> BoxFuture<'a, Result<(), Error>>;
@@ -138,11 +145,11 @@ pub enum Error {
     UnknownGroup,
     /// The Group's coordinator was not found by the last searches, didn't answer in time, or
     /// refused (a SOAP fault), or answered without what was asked for, except as
-    /// [`Sonos::seek`] says when file selection may have acted.
+    /// [`Sonos::select`] says when track selection may have acted.
     #[error("the Group's coordinator did not do what was asked")]
     GroupFailed,
-    /// A seek selected its queue track before failing at REL_TIME, or the track selection
-    /// was sent but not confirmed or refused. Playback may now be at that file's start.
+    /// A queue track selection was sent but neither confirmed nor refused. Playback may now
+    /// be at that track's start.
     #[error("a file seek failed after the queue track may have changed")]
     SeekMayHaveMoved,
 }

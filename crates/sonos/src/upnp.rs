@@ -201,17 +201,26 @@ impl Sonos for Upnp {
         Box::pin(self.control(group, Control::Resume))
     }
 
+    fn select<'a>(
+        &'a self,
+        group: &'a str,
+        track: usize,
+        time: Duration,
+    ) -> BoxFuture<'a, Result<(), Error>> {
+        let deadline = tokio::time::Instant::now() + time.min(CONTROL_TIMEOUT);
+        Box::pin(self.shared.control(group, Control::Select(track), deadline))
+    }
+
     fn seek<'a>(
         &'a self,
         group: &'a str,
-        track: Option<usize>,
         position: Duration,
         time: Duration,
     ) -> BoxFuture<'a, Result<(), Error>> {
         let deadline = tokio::time::Instant::now() + time.min(CONTROL_TIMEOUT);
         Box::pin(
             self.shared
-                .control(group, Control::Seek { track, position }, deadline),
+                .control(group, Control::Seek(position), deadline),
         )
     }
 
@@ -225,12 +234,10 @@ impl Sonos for Upnp {
 enum Control {
     Pause,
     Resume,
-    /// To this far into a track: into this one of the queue (0-based) when given, else into
-    /// the current one.
-    Seek {
-        track: Option<usize>,
-        position: Duration,
-    },
+    /// To the start of this track of the queue (0-based).
+    Select(usize),
+    /// To this far into the current track.
+    Seek(Duration),
     /// To this volume, at most [`MAX_VOLUME`].
     SetVolume(u8),
 }
@@ -248,7 +255,8 @@ impl Control {
                 "Play",
                 vec![("Speed", "1".to_owned())],
             ),
-            Self::Seek { position, .. } => (
+            Self::Select(track) => (Service::AvTransport, "Seek", track_seek(track)),
+            Self::Seek(position) => (
                 Service::AvTransport,
                 "Seek",
                 vec![
@@ -267,8 +275,7 @@ impl Control {
     /// The call that must come right before [`Control::call`], if any: a fresh
     /// `SnapshotGroupVolume` before a volume is set (`SetGroupVolume` changes the members'
     /// volumes in proportion to the last snapshot, which may predate a member's volume changed
-    /// on its own), and selecting the given track before a time seek, even for the current
-    /// track (`REL_TIME` seeks only within the selected track).
+    /// on its own).
     fn before(self) -> Option<Call> {
         match self {
             Self::SetVolume(_) => Some((
@@ -276,10 +283,7 @@ impl Control {
                 "SnapshotGroupVolume",
                 Vec::new(),
             )),
-            Self::Seek {
-                track: Some(track), ..
-            } => Some((Service::AvTransport, "Seek", track_seek(track))),
-            Self::Pause | Self::Resume | Self::Seek { track: None, .. } => None,
+            Self::Pause | Self::Resume | Self::Select(_) | Self::Seek(_) => None,
         }
     }
 }
@@ -611,21 +615,10 @@ impl Shared {
     ) -> Result<(), Error> {
         let coordinator = self.coordinator(group, deadline).await?;
         let what = "control the Group";
-        let mut moved = false;
-        let selects_track = matches!(control, Control::Seek { track: Some(_), .. });
-        for (step, (service, action, arguments)) in control
-            .before()
-            .into_iter()
-            .chain([control.call()])
-            .enumerate()
-        {
-            let selecting = selects_track && step == 0;
+        let selecting = matches!(control, Control::Select(_));
+        for (service, action, arguments) in control.before().into_iter().chain([control.call()]) {
             if tokio::time::Instant::now() >= deadline {
-                return Err(if moved {
-                    Error::SeekMayHaveMoved
-                } else {
-                    Error::GroupFailed
-                });
+                return Err(Error::GroupFailed);
             }
             let arguments = borrowed(&arguments);
             let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -651,13 +644,12 @@ impl Shared {
             );
             if !matches!(&answer, Ok(Ok(_))) {
                 tracing::warn!(group, action, ?answer, what, "a Group's coordinator failed");
-                return Err(if moved || (selecting && !refused) {
+                return Err(if selecting && !refused {
                     Error::SeekMayHaveMoved
                 } else {
                     Error::GroupFailed
                 });
             }
-            moved |= selecting;
         }
         Ok(())
     }
@@ -1462,14 +1454,7 @@ mod tests {
         drop(closed);
         assert_eq!(
             shared
-                .control(
-                    kitchen.uuid(),
-                    Control::Seek {
-                        track: Some(0),
-                        position: Duration::from_secs(5)
-                    },
-                    soon(CONTROL_TIMEOUT)
-                )
+                .control(kitchen.uuid(), Control::Select(0), soon(CONTROL_TIMEOUT))
                 .await,
             Err(Error::GroupFailed)
         );
@@ -1497,11 +1482,7 @@ mod tests {
 
     #[test]
     fn a_seek_by_track_counts_from_one() {
-        let first = Control::Seek {
-            track: Some(0),
-            position: Duration::ZERO,
-        };
-        let (_, action, arguments) = first.before().unwrap();
+        let (_, action, arguments) = Control::Select(0).call();
         assert_eq!(
             (action, arguments),
             (
@@ -1510,10 +1491,7 @@ mod tests {
             )
         );
         assert_eq!(track_seek(2)[1], ("Target", "3".to_owned()));
-        let within = Control::Seek {
-            track: None,
-            position: Duration::from_secs(61),
-        };
+        let within = Control::Seek(Duration::from_secs(61));
         assert!(within.before().is_none());
         assert_eq!(
             within.call().2,
@@ -1538,30 +1516,22 @@ mod tests {
             )
             .await
             .unwrap();
-        for (fault, track, error) in [
-            (Fault::RefuseControl, Some(0), Error::GroupFailed),
-            (Fault::RefuseSeek, Some(0), Error::SeekMayHaveMoved),
-            (Fault::HangControl, Some(0), Error::SeekMayHaveMoved),
-            (
-                Fault::BareTrackSeekFailure,
-                Some(0),
-                Error::SeekMayHaveMoved,
-            ),
-            (Fault::RefuseSeek, None, Error::GroupFailed),
+        let (select, seek) = (Control::Select(0), Control::Seek(Duration::from_secs(5)));
+        for (fault, control, error) in [
+            (Fault::RefuseControl, select, Error::GroupFailed),
+            (Fault::RefuseTrackSeek, select, Error::GroupFailed),
+            (Fault::HangControl, select, Error::SeekMayHaveMoved),
+            (Fault::BareTrackSeekFailure, select, Error::SeekMayHaveMoved),
+            (Fault::RefuseSeek, seek, Error::GroupFailed),
+            (Fault::HangSeek, seek, Error::GroupFailed),
         ] {
             household.set_fault(&kitchen, fault);
             assert_eq!(
                 shared
-                    .control(
-                        kitchen.uuid(),
-                        Control::Seek {
-                            track,
-                            position: Duration::from_secs(5),
-                        },
-                        soon(Duration::from_millis(150))
-                    )
+                    .control(kitchen.uuid(), control, soon(Duration::from_millis(150)))
                     .await,
-                Err(error)
+                Err(error),
+                "{fault:?} {control:?}"
             );
         }
     }
@@ -1745,12 +1715,9 @@ mod tests {
         assert_eq!(household.position(&kitchen), Duration::from_secs(90));
 
         // A fraction of a second is dropped.
-        control(Control::Seek {
-            track: None,
-            position: Duration::from_millis(125_900),
-        })
-        .await
-        .unwrap();
+        control(Control::Seek(Duration::from_millis(125_900)))
+            .await
+            .unwrap();
         assert_eq!(household.position(&kitchen), Duration::from_secs(125));
         assert_eq!(household.transport_state(&kitchen), "PAUSED_PLAYBACK");
 
@@ -1788,14 +1755,12 @@ mod tests {
             .unwrap();
         let before = household.asked(&kitchen, "AVTransport#Seek");
 
-        let seek = Control::Seek {
-            track: Some(2),
-            position: Duration::from_secs(5),
-        };
-        shared
-            .control(kitchen.uuid(), seek, soon(CONTROL_TIMEOUT))
-            .await
-            .unwrap();
+        for control in [Control::Select(2), Control::Seek(Duration::from_secs(5))] {
+            shared
+                .control(kitchen.uuid(), control, soon(CONTROL_TIMEOUT))
+                .await
+                .unwrap();
+        }
         assert_eq!(household.uri(&kitchen).as_ref(), Some(&urls[2]));
         assert_eq!(household.position(&kitchen), Duration::from_secs(5));
         assert_eq!(household.transport_state(&kitchen), "PLAYING");
@@ -1832,10 +1797,7 @@ mod tests {
             for control in [
                 Control::Pause,
                 Control::Resume,
-                Control::Seek {
-                    track: Some(0),
-                    position: Duration::ZERO,
-                },
+                Control::Select(0),
                 Control::SetVolume(10),
             ] {
                 assert_eq!(
@@ -1866,10 +1828,8 @@ mod tests {
         for control in [
             Control::Pause,
             Control::Resume,
-            Control::Seek {
-                track: None,
-                position: Duration::from_secs(5),
-            },
+            Control::Select(0),
+            Control::Seek(Duration::from_secs(5)),
             Control::SetVolume(10),
         ] {
             assert_eq!(

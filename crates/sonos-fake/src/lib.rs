@@ -264,6 +264,9 @@ pub enum Fault {
     /// It answers `Play` with a SOAP fault (UPnP error 701), changing nothing, and everything
     /// else correctly.
     RefusePlay,
+    /// It answers `Play` correctly, but only after this long (in real time), and acts only
+    /// then; everything else correctly.
+    SlowPlay(Duration),
     /// It accepts `Seek` by time (`REL_TIME`) and never answers it, changing nothing, and
     /// answers everything else correctly (a `Seek` by track too).
     HangSeek,
@@ -647,6 +650,23 @@ impl Household {
     /// [`Household::set_url_length`] says.
     pub fn set_queue_lengths(&self, coordinator: &PlayerId, lengths: &[Duration]) {
         self.shared.lock().player_mut(coordinator).queue_lengths = lengths.to_vec();
+    }
+
+    /// Reorders `coordinator`'s queue as if the listener dragged its tracks in the Sonos app:
+    /// its track at place `order[n]` (0-based) moves to place `n`. The Group stays at the track
+    /// it was at, now at its new place, playing or paused as it was.
+    pub fn reorder_queue(&self, coordinator: &PlayerId, order: &[usize]) {
+        let now = self.shared.clock.now();
+        let mut state = self.shared.lock();
+        let player = state.coordinator_mut(coordinator);
+        player.queue = order.iter().map(|&n| player.queue[n].clone()).collect();
+        let transport = &mut player.transport;
+        transport.settle(now);
+        transport.tracks = order.iter().map(|&n| transport.tracks[n].clone()).collect();
+        transport.current = order
+            .iter()
+            .position(|&n| n == transport.current)
+            .expect("the reordered queue keeps the current track");
     }
 
     /// Changes the queue mode as if the listener set it in the Sonos app.
@@ -1311,6 +1331,10 @@ async fn control(State(served): State<Served>, headers: HeaderMap, request: Stri
             return upnp_fault(701);
         }
         Some(Fault::RefusePlay) if action == "Play" => return upnp_fault(701),
+        Some(Fault::SlowPlay(delay)) if action == "Play" => {
+            tokio::time::sleep(delay).await;
+            true
+        }
         Some(Fault::RefuseSeek | Fault::RefuseSeekSlowPause(_)) if seek_by_time => {
             return upnp_fault(701);
         }
@@ -1340,6 +1364,7 @@ async fn control(State(served): State<Served>, headers: HeaderMap, request: Stri
             | Fault::BareTrackSeekFailure
             | Fault::RefuseTrackSeek
             | Fault::RefusePlay
+            | Fault::SlowPlay(_)
             | Fault::HangSeek
             | Fault::RefuseSeekSlowPause(_)
             | Fault::FailGroupVolume
