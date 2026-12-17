@@ -1296,9 +1296,10 @@ async fn a_start_left_too_little_time_to_seek_sends_nothing() {
     setup
         .set_progress(&setup.user, &episode, 754.6, false)
         .await;
-    // Resolving takes about 7.5 of the start's 14 seconds: less than the Group's 4 to play
-    // and 4 to seek are left.
-    forwarder.delay_by(Duration::from_millis(7500)).await;
+    // Resolving takes at least 6.5 of the start's 14 seconds: less than the Group's 4 to play
+    // and 4 to seek are left. The delay is a floor, so just past those 6 seconds is enough,
+    // and leaves a busy Audiobookshelf 3.5 of a Library Server request's 10 seconds to answer.
+    forwarder.delay_by(Duration::from_millis(6500)).await;
 
     let start = Instant::now();
     assert_eq!(
@@ -1309,7 +1310,7 @@ async fn a_start_left_too_little_time_to_seek_sends_nothing() {
     let elapsed = start.elapsed();
     // It waited for the slow Library Server, then answered within the App's 15 seconds.
     assert!(
-        Duration::from_millis(7500) <= elapsed && elapsed < Duration::from_secs(15),
+        Duration::from_millis(6500) <= elapsed && elapsed < Duration::from_secs(15),
         "{elapsed:?}"
     );
 
@@ -1328,9 +1329,10 @@ async fn a_start_at_0_after_a_slow_resolve_still_has_time_to_play() {
     let setup = setup_on(Arc::clone(&abs), &forwarder.url()).await;
     let api = setup.bridge.api();
     let episode = setup.episode(0);
-    // Resolving takes about 7.5 of the start's 14 seconds: a start without Progress sends no
-    // seek, so the Group's 4 to play are still left.
-    forwarder.delay_by(Duration::from_millis(7500)).await;
+    // Resolving takes at least 6.5 of the start's 14 seconds, too long for a seek after
+    // playing: a start without Progress sends no seek, so the Group's 4 to play are still
+    // left. As above, the rest of a Library Server request's 10 seconds is Audiobookshelf's.
+    forwarder.delay_by(Duration::from_millis(6500)).await;
 
     let start = Instant::now();
     let handoff = api
