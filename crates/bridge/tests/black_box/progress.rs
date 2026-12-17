@@ -3026,7 +3026,8 @@ async fn takeover_by_regroup_writes_the_cached_position_when_a_replacement_canno
 
 /// Kitchen, still playing the old stream at 605 seconds of a 600-second Item whose length it
 /// doesn't tell, regroups; Bob's start wins while Takeover checks Alice's key. Takeover's
-/// final Progress is the fresh position over the cached 590, never Finished.
+/// final Progress is 605, never Finished. The Bridge read and cached 605 once Kitchen passed
+/// the Item's end, so this doesn't tell the fresh position from the cached one.
 #[tokio::test]
 async fn takeover_by_regroup_while_playing_is_never_finished_when_a_replacement_wins() {
     let (proxy, setup) = setup_with_proxy().await;
@@ -3061,6 +3062,45 @@ async fn takeover_by_regroup_while_playing_is_never_finished_when_a_replacement_
         setup.progress(&setup.alice, &episode).await,
         Some((605.0, false))
     );
+}
+
+/// Kitchen regroups while playing the old stream, cached at 30 seconds; Takeover waits for
+/// Alice's key check, and Kitchen plays on to 40 seconds, unseen by the Bridge, before Bob's
+/// start wins Kitchen's turn. The replacement writes Alice's final Progress from the position
+/// it reads, not the cache.
+#[tokio::test]
+async fn takeover_by_regroup_writes_the_fresh_position_when_a_replacement_wins() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    let old_stream = alice_playing(&setup, 30).await;
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    let identities = proxy.identity_requests();
+    let identity = proxy.hold_next_identity();
+    setup.household.join(&setup.office, &setup.kitchen);
+    eventually(
+        "the Takeover's identity check never arrived",
+        WITHIN,
+        async || proxy.identity_requests() > identities,
+    )
+    .await;
+    // Not `advance`: the supervisor, waiting for the key check, is not there to follow.
+    setup.clock.advance(Duration::from_secs(10));
+    assert_eq!(setup.household.transport_state(&setup.kitchen), "PLAYING");
+    assert_eq!(
+        setup.household.position(&setup.kitchen),
+        Duration::from_secs(40)
+    );
+    setup.start(&setup.bobs, &setup.episode(1), None).await;
+    assert_bobs_handoff_listed(&setup).await;
+    drop(identity);
+    assert_gone(&old_stream).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((40.0, false))
+    );
+    assert_bobs_handoff_listed(&setup).await;
 }
 
 /// Bedroom leaves Kitchen's Group, Kitchen staying coordinator: fewer members, all of them
