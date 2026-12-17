@@ -11,6 +11,9 @@
 //! - [`LibraryProxy::delay_next_identity`]: the next `GET /api/me` only after a while, as a
 //!   slow Library Server would.
 //! - [`LibraryProxy::hold_next_identity`]: the next `GET /api/me` until the test releases it.
+//! - [`LibraryProxy::hold_next_identity_answer`], [`LibraryProxy::hold_next_item_answer`]: the
+//!   next `GET /api/me`'s or Item lookup's answer, once the Library Server gave it, until the
+//!   test releases it.
 //! - [`LibraryProxy::reject_progress_writes`]: every `PATCH /api/me/progress/...` at once with
 //!   401, as for a rejected key, while the key stays valid, until
 //!   [`LibraryProxy::pass_progress_writes`].
@@ -74,6 +77,10 @@ struct Faults {
     next_write_held: Mutex<Option<Held>>,
     /// What the next `GET /api/me` waits for before it is passed on, if anything.
     next_identity_held: Mutex<Option<Held>>,
+    /// What the next `GET /api/me`'s answer waits for before it is passed back, if anything.
+    next_identity_answer_held: Mutex<Option<Held>>,
+    /// What the next Item lookup's answer waits for before it is passed back, if anything.
+    next_item_answer_held: Mutex<Option<Held>>,
 }
 
 #[derive(Clone)]
@@ -145,6 +152,17 @@ impl LibraryProxy {
         hold(&self.faults.next_identity_held)
     }
 
+    /// The next `GET /api/me` is passed on as ever, and its answer held once the Library
+    /// Server gave it, until the returned [`HeldAnswer`] is released (or dropped).
+    pub fn hold_next_identity_answer(&self) -> HeldAnswer {
+        hold_answer(&self.faults.next_identity_answer_held)
+    }
+
+    /// As [`Self::hold_next_identity_answer`], for the next Item lookup.
+    pub fn hold_next_item_answer(&self) -> HeldAnswer {
+        hold_answer(&self.faults.next_item_answer_held)
+    }
+
     /// From now on, Progress writes are rejected with 401 at once.
     pub fn reject_progress_writes(&self) {
         self.faults
@@ -208,6 +226,12 @@ fn hold(slot: &Mutex<Option<Held>>) -> HeldRequest {
     HeldRequest { release, answer }
 }
 
+/// Arms `slot` to hold the answer to the next request it is for.
+fn hold_answer(slot: &Mutex<Option<Held>>) -> HeldAnswer {
+    let HeldRequest { release, answer } = hold(slot);
+    HeldAnswer { release, answer }
+}
+
 /// Waits, if `slot` is armed, until its held request is released (or dropped); returns what
 /// to tell once the Library Server answered it.
 async fn pass_held(slot: &Mutex<Option<Held>>) -> Option<oneshot::Sender<()>> {
@@ -237,6 +261,29 @@ impl HeldRequest {
             .await
             .expect("no held request was answered: none arrived to be held")
             .expect("the held request was dropped unanswered");
+    }
+}
+
+/// Lets a Library Server answer held by the proxy go back
+/// ([`LibraryProxy::hold_next_identity_answer`], [`LibraryProxy::hold_next_item_answer`]).
+pub struct HeldAnswer {
+    release: oneshot::Sender<()>,
+    answer: oneshot::Receiver<()>,
+}
+
+impl HeldAnswer {
+    /// Waits until the Library Server answered the request, now held. Panics if none was
+    /// answered within [`WITHIN`].
+    pub async fn answered(&mut self) {
+        tokio::time::timeout(WITHIN, &mut self.answer)
+            .await
+            .expect("no request was answered: none arrived to be held")
+            .expect("the held request was dropped unanswered");
+    }
+
+    /// Passes the held answer back.
+    pub fn release(self) {
+        let _ = self.release.send(());
     }
 }
 
@@ -288,6 +335,15 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
         let response = Response::builder().status(StatusCode::INTERNAL_SERVER_ERROR);
         return response.body(Body::empty()).expect("response");
     }
+    let mut held_answer = if item_lookup {
+        faults
+            .next_item_answer_held
+            .lock()
+            .expect("held answer")
+            .take()
+    } else {
+        None
+    };
     let mut answered = None;
     if progress_write {
         answered = pass_held(&faults.next_write_held).await;
@@ -296,6 +352,11 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
     }
     if parts.method == Method::GET && parts.uri.path() == "/api/me" {
         faults.identity_requests.fetch_add(1, Ordering::SeqCst);
+        held_answer = faults
+            .next_identity_answer_held
+            .lock()
+            .expect("held answer")
+            .take();
         if faults.hang_identity.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
@@ -329,6 +390,11 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
     if let Some(answered) = answered {
         // Dropped by now if the test no longer waits for it.
         let _ = answered.send(());
+    }
+    if let Some(Held { held, answered }) = held_answer {
+        let _ = answered.send(());
+        // Released or dropped, it goes back.
+        let _ = held.await;
     }
     if (hidden || ogg) && status.is_success() {
         let mut json: serde_json::Value = serde_json::from_slice(&bytes).expect("Item JSON");

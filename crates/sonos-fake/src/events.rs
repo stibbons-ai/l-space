@@ -19,6 +19,7 @@ struct Lease {
     topology: bool,
     expires: Instant,
     seq: u32,
+    renewals: usize,
 }
 
 #[derive(Debug)]
@@ -69,6 +70,13 @@ impl Events {
             .find(|(_, lease)| lease.player == player && !lease.topology)
             .map(|(sid, lease)| (sid.clone(), lease.seq))
     }
+
+    pub(super) fn renewals_of(&self, sid: &str) -> usize {
+        self.lock()
+            .leases
+            .get(sid)
+            .map_or(0, |lease| lease.renewals)
+    }
 }
 
 pub(super) async fn subscribe(
@@ -98,6 +106,7 @@ pub(super) async fn subscribe(
             return StatusCode::PRECONDITION_FAILED.into_response();
         }
         lease.expires = expires;
+        lease.renewals += 1;
         events.renewals += 1;
         sid.to_owned()
     } else {
@@ -125,6 +134,7 @@ pub(super) async fn subscribe(
                 topology: uri.path().contains("ZoneGroupTopology"),
                 expires,
                 seq: 0,
+                renewals: 0,
             },
         );
         sid

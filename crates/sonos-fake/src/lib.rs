@@ -657,6 +657,11 @@ impl Household {
         self.shared.events.lock().renewals
     }
 
+    /// Successful GENA renewals of lease `sid` so far; 0 once it is gone.
+    pub fn renewals_of(&self, sid: &str) -> usize {
+        self.shared.events.renewals_of(sid)
+    }
+
     /// Sends current GENA snapshots again. Used to exercise delayed and duplicate hints.
     pub fn notify(&self) {
         self.changed();

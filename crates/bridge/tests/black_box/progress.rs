@@ -23,7 +23,7 @@ use test_support::bridge::{
 };
 use test_support::{WITHIN, eventually};
 
-use crate::library_proxy::LibraryProxy;
+use crate::library_proxy::{HeldRequest, LibraryProxy};
 
 /// The SOAP action a Bridge reads a Group's transport state with, as `sonos-fake` records it.
 const READ: &str = "AVTransport#GetTransportInfo";
@@ -1415,6 +1415,46 @@ async fn alice_paused_then_stopped_a_second_before_the_end(setup: &Setup) {
     setup.household.stop(&setup.kitchen);
 }
 
+/// Bob starts episode 1 on Kitchen while `takeover` has Kitchen taken over, and wins Kitchen's
+/// turn while the Takeover checks Alice's key, that check held. The Takeover gives the check
+/// 3 seconds (real time), so Bob's Library Server lookups are answered before `takeover`
+/// (his key check's and Item lookup's answers held by the proxy): once the Takeover's check is
+/// held and `meanwhile` done, his start has only Kitchen left to ask before it takes the turn.
+/// Returns the held check, once Bob's Handoff is listed, and what `meanwhile` gave.
+async fn replace_during_the_takeover_check<T>(
+    proxy: &LibraryProxy,
+    setup: &Setup,
+    takeover: impl FnOnce(),
+    meanwhile: impl AsyncFnOnce() -> T,
+) -> (HeldRequest, T) {
+    let mut bobs = (
+        proxy.hold_next_identity_answer(),
+        proxy.hold_next_item_answer(),
+    );
+    let replacement = setup.episode(1);
+    let start = setup.start(&setup.bobs, &replacement, None);
+    let race = async {
+        bobs.0.answered().await;
+        bobs.1.answered().await;
+        let identities = proxy.identity_requests();
+        let identity = proxy.hold_next_identity();
+        takeover();
+        eventually(
+            "the Takeover's identity check never arrived",
+            WITHIN,
+            async || proxy.identity_requests() > identities,
+        )
+        .await;
+        let value = meanwhile().await;
+        bobs.0.release();
+        bobs.1.release();
+        (identity, value)
+    };
+    let ((), held) = tokio::join!(start, race);
+    assert_bobs_handoff_listed(setup).await;
+    held
+}
+
 /// Asserts Bob's Handoff of episode 1 is the one listed.
 async fn assert_bobs_handoff_listed(setup: &Setup) {
     let listed = setup.bridge.api().handoffs(&setup.bobs).await;
@@ -1947,21 +1987,13 @@ async fn replacement_during_takeover(finished: bool) {
     setup
         .set_progress(&setup.alice, &episode, 11.0, false)
         .await;
-    let identities = proxy.identity_requests();
-    let identity = proxy.hold_next_identity();
-    setup.household.play(
-        &setup.kitchen,
-        FakeTrack::new("Radio", Duration::from_secs(3600)),
-    );
-    eventually(
-        "Takeover identity check never arrived",
-        WITHIN,
-        async || proxy.identity_requests() > identities,
-    )
-    .await;
+    let radio = || {
+        let radio = FakeTrack::new("Radio", Duration::from_secs(3600));
+        setup.household.play(&setup.kitchen, radio);
+    };
+    let (identity, ()) =
+        replace_during_the_takeover_check(&proxy, &setup, radio, async || {}).await;
     let replacement = setup.episode(1);
-    setup.start(&setup.bobs, &replacement, None).await;
-    assert_bobs_handoff_listed(&setup).await;
     // The replacement won the turn while the Takeover's identity check was still held.
     drop(identity);
     assert_eq!(setup.progress(&setup.alice, &episode).await, Some(expected));
@@ -2061,21 +2093,27 @@ async fn takeover_subscription_failure_recovers_and_never_counts_as_a_source_cha
         .wait_for_progress(&setup.alice, &setup.episode(0), (31.0, false))
         .await;
     assert_eq!(setup.handoffs().await, 1);
+    // Kitchen's last notification again: 200 while the Bridge holds a live lease for `sid`
+    // (a duplicate, which changes nothing), 412 otherwise.
+    let repeat_last = async |seq: u32| {
+        reqwest::Client::new()
+            .request(reqwest::Method::from_bytes(b"NOTIFY").unwrap(), format!("{}/sonos/events", setup.bridge.url()))
+            .header("NT", "upnp:event").header("NTS", "upnp:propchange")
+            .header("SID", &sid).header("SEQ", seq.wrapping_sub(1).to_string())
+            .body(r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><ZoneGroupState>hint</ZoneGroupState></e:property></e:propertyset>"#)
+            .send().await.unwrap().status()
+    };
     // A refused renewal (503, not invalid SID) must not revoke the unexpired callback lease.
-    let response = reqwest::Client::new()
-        .request(reqwest::Method::from_bytes(b"NOTIFY").unwrap(), format!("{}/sonos/events", setup.bridge.url()))
-        .header("NT", "upnp:event").header("NTS", "upnp:propchange")
-        .header("SID", &sid).header("SEQ", seq.wrapping_sub(1).to_string())
-        .body(r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><ZoneGroupState>hint</ZoneGroupState></e:property></e:propertyset>"#)
-        .send().await.unwrap();
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    assert_eq!(repeat_last(seq).await, reqwest::StatusCode::OK);
     setup.household.reject_subscriptions(false);
-    let renewals = setup.household.renewals();
+    let renewals = setup.household.renewals_of(&sid);
     setup.advance(6).await;
+    // Kitchen's own lease, not any lease: another endpoint's retry can land first, and the
+    // clock must not pass the original grant while Kitchen's retry is still on its way.
     eventually(
         "the refused renewal was never retried",
         WITHIN,
-        async || setup.household.renewals() > renewals,
+        async || setup.household.renewals_of(&sid) > renewals,
     )
     .await;
     // Past the original 60-second grant, after the cadence at 60: only a callback through
@@ -2089,8 +2127,21 @@ async fn takeover_subscription_failure_recovers_and_never_counts_as_a_source_cha
             .household
             .transport_subscription(&setup.kitchen)
             .map(|(renewed, _)| renewed),
-        Some(sid)
+        Some(sid.clone())
     );
+    // The publisher renewing it does not mean the Bridge has taken its answer yet.
+    eventually(
+        "the Bridge never took the renewed lease",
+        WITHIN,
+        async || {
+            let (_, seq) = setup
+                .household
+                .transport_subscription(&setup.kitchen)
+                .unwrap();
+            repeat_last(seq).await == reqwest::StatusCode::OK
+        },
+    )
+    .await;
     setup.household.play(
         &setup.kitchen,
         FakeTrack::new("External", Duration::from_secs(3600)),
@@ -2721,18 +2772,10 @@ async fn takeover_by_a_regroup_is_finalized_by_a_replacement_that_wins_the_turn(
     setup
         .set_progress(&setup.alice, &episode, 11.0, false)
         .await;
-    let identities = proxy.identity_requests();
-    let identity = proxy.hold_next_identity();
     // Same coordinator, still loading the old stream: only membership changed.
-    setup.household.join(&setup.office, &setup.kitchen);
-    eventually(
-        "the regroup's identity check never arrived",
-        WITHIN,
-        async || proxy.identity_requests() > identities,
-    )
-    .await;
-    setup.start(&setup.bobs, &setup.episode(1), None).await;
-    assert_bobs_handoff_listed(&setup).await;
+    let regroup = || setup.household.join(&setup.office, &setup.kitchen);
+    let (identity, ()) =
+        replace_during_the_takeover_check(&proxy, &setup, regroup, async || {}).await;
     drop(identity);
     assert_gone(&old_stream).await;
     assert_eq!(
@@ -2816,23 +2859,16 @@ async fn takeover_past_the_items_length(replaced: bool) {
         setup.progress(&setup.alice, &episode).await,
         Some((590.0, false))
     );
-    let identities = proxy.identity_requests();
-    let identity = replaced.then(|| proxy.hold_next_identity());
-    setup.household.play(
-        &setup.kitchen,
-        FakeTrack::new("Radio", Duration::from_secs(3600)),
-    );
-    if let Some(identity) = identity {
-        eventually(
-            "the Takeover's identity check never arrived",
-            WITHIN,
-            async || proxy.identity_requests() > identities,
-        )
-        .await;
-        setup.start(&setup.bobs, &setup.episode(1), None).await;
-        assert_bobs_handoff_listed(&setup).await;
+    let radio = || {
+        let radio = FakeTrack::new("Radio", Duration::from_secs(3600));
+        setup.household.play(&setup.kitchen, radio);
+    };
+    if replaced {
+        let (identity, ()) =
+            replace_during_the_takeover_check(&proxy, &setup, radio, async || {}).await;
         drop(identity);
     } else {
+        radio();
         setup.wait_until_no_handoff().await;
     }
     assert_eq!(
@@ -2985,27 +3021,20 @@ async fn regroup_then_replacement_on(unreadable: bool) {
     setup
         .set_progress(&setup.alice, &episode, 11.0, false)
         .await;
-    let identities = proxy.identity_requests();
-    let identity = proxy.hold_next_identity();
-    setup.household.join(&setup.office, &setup.kitchen);
-    eventually(
-        "the Takeover's identity check never arrived",
-        WITHIN,
-        async || proxy.identity_requests() > identities,
-    )
+    let regroup = || setup.household.join(&setup.office, &setup.kitchen);
+    let (identity, held) = replace_during_the_takeover_check(&proxy, &setup, regroup, async || {
+        if unreadable {
+            Some(
+                setup
+                    .household
+                    .hold_next_call(&setup.kitchen, "GetPositionInfo"),
+            )
+        } else {
+            setup.household.select_source(&setup.kitchen, "");
+            None
+        }
+    })
     .await;
-    let held = if unreadable {
-        Some(
-            setup
-                .household
-                .hold_next_call(&setup.kitchen, "GetPositionInfo"),
-        )
-    } else {
-        setup.household.select_source(&setup.kitchen, "");
-        None
-    };
-    setup.start(&setup.bobs, &setup.episode(1), None).await;
-    assert_bobs_handoff_listed(&setup).await;
     drop((held, identity));
     assert_gone(&old_stream).await;
     assert_eq!(
@@ -3046,17 +3075,9 @@ async fn takeover_by_regroup_while_playing_is_never_finished_when_a_replacement_
         setup.progress(&setup.alice, &episode).await,
         Some((590.0, false))
     );
-    let identities = proxy.identity_requests();
-    let identity = proxy.hold_next_identity();
-    setup.household.join(&setup.office, &setup.kitchen);
-    eventually(
-        "the Takeover's identity check never arrived",
-        WITHIN,
-        async || proxy.identity_requests() > identities,
-    )
-    .await;
-    setup.start(&setup.bobs, &setup.episode(1), None).await;
-    assert_bobs_handoff_listed(&setup).await;
+    let regroup = || setup.household.join(&setup.office, &setup.kitchen);
+    let (identity, ()) =
+        replace_during_the_takeover_check(&proxy, &setup, regroup, async || {}).await;
     drop(identity);
     assert_eq!(
         setup.progress(&setup.alice, &episode).await,
@@ -3076,24 +3097,17 @@ async fn takeover_by_regroup_writes_the_fresh_position_when_a_replacement_wins()
     setup
         .set_progress(&setup.alice, &episode, 11.0, false)
         .await;
-    let identities = proxy.identity_requests();
-    let identity = proxy.hold_next_identity();
-    setup.household.join(&setup.office, &setup.kitchen);
-    eventually(
-        "the Takeover's identity check never arrived",
-        WITHIN,
-        async || proxy.identity_requests() > identities,
-    )
+    let regroup = || setup.household.join(&setup.office, &setup.kitchen);
+    let (identity, ()) = replace_during_the_takeover_check(&proxy, &setup, regroup, async || {
+        // Not `advance`: the supervisor, waiting for the key check, is not there to follow.
+        setup.clock.advance(Duration::from_secs(10));
+        assert_eq!(setup.household.transport_state(&setup.kitchen), "PLAYING");
+        assert_eq!(
+            setup.household.position(&setup.kitchen),
+            Duration::from_secs(40)
+        );
+    })
     .await;
-    // Not `advance`: the supervisor, waiting for the key check, is not there to follow.
-    setup.clock.advance(Duration::from_secs(10));
-    assert_eq!(setup.household.transport_state(&setup.kitchen), "PLAYING");
-    assert_eq!(
-        setup.household.position(&setup.kitchen),
-        Duration::from_secs(40)
-    );
-    setup.start(&setup.bobs, &setup.episode(1), None).await;
-    assert_bobs_handoff_listed(&setup).await;
     drop(identity);
     assert_gone(&old_stream).await;
     assert_eq!(
