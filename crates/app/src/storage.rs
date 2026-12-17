@@ -405,7 +405,7 @@ fn write_private(path: &Path, contents: &[u8]) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use api::{CurrentUser, LibraryServer, SessionToken};
+    use api::{CurrentUser, ItemId, LibraryServer, LocalStart, SessionToken};
     use serde_json::json;
 
     use super::{SpeedKey, SpeedKind, Stored, StoredSession};
@@ -534,5 +534,46 @@ mod tests {
             ..podcast("http://home", "p1")
         };
         assert_eq!(stored.speed(&audiobooks), Speed::Normal);
+    }
+
+    /// A start of `library_item` (with `episode` for a podcast's) in Library `lib`.
+    fn start(library_item: &str, episode: Option<&str>) -> LocalStart {
+        LocalStart {
+            item: ItemId {
+                library_item: library_item.to_owned(),
+                episode: episode.map(str::to_owned),
+            },
+            title: "t".to_owned(),
+            author: None,
+            podcast: None,
+            stream: "/stream/s/f".to_owned(),
+            artwork: None,
+            start_at: 0.0,
+            duration: None,
+            library: Some("lib".to_owned()),
+        }
+    }
+
+    fn key(started: &LocalStart) -> SpeedKey {
+        SpeedKey::of_start("http://home", started).expect("a key")
+    }
+
+    /// Episodes share their podcast's speed, not their Library's: two podcasts in one Library
+    /// keep their own. Audiobooks in one Library share theirs.
+    #[test]
+    fn a_speed_is_kept_per_podcast_and_per_audiobook_library() {
+        let mut stored = Stored::default();
+        stored.set_speed(key(&start("pod-a", Some("ep-1"))), Speed::X1_5);
+        stored.set_speed(key(&start("book-1", None)), Speed::X2);
+
+        assert_eq!(
+            stored.speed(&key(&start("pod-a", Some("ep-2")))),
+            Speed::X1_5
+        );
+        assert_eq!(
+            stored.speed(&key(&start("pod-b", Some("ep-3")))),
+            Speed::Normal
+        );
+        assert_eq!(stored.speed(&key(&start("book-2", None))), Speed::X2);
     }
 }
