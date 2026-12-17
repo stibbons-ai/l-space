@@ -1308,8 +1308,9 @@ async fn a_group_that_refuses_or_does_not_answer_the_seek_keeps_no_handoff() {
 
 /// A resolve just past the 6 of the start's 14 seconds after which the Group's 4 to play and
 /// 4 to seek no longer fit. The delay counts against the Library Server client's 10 seconds
-/// per request, so keeping it this low leaves the real Audiobookshelf the most time to answer
-/// on a loaded host (it took over 2.5 seconds under a parallel build).
+/// per request, so keeping it this low leaves the rest of the request the most time on a
+/// loaded host (under a full check, a request's remainder after the delay took over 2.5
+/// seconds).
 const SLOW_RESOLVE: Duration = Duration::from_millis(6100);
 
 #[tokio::test]
