@@ -5317,6 +5317,48 @@ fn a_report_lost_behind_a_newer_one_is_not_sent_again() {
     });
 }
 
+/// A pause's report fails for want of the Bridge; once it is back, a skip while still paused
+/// lands, and the pause's older position is not tried again over it.
+#[test]
+fn a_paused_skip_after_the_bridge_is_back_is_not_overwritten_by_the_retry() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let (front, log, down) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone {
+            mut app, player, ..
+        } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+        app.play_on_phone().await;
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &episode, (30.0, false)).await;
+
+        clock.advance(Duration::from_secs(10));
+        down.store(true, Ordering::SeqCst);
+        app.toggle_local().await;
+        eventually("the pause's report couldn't reach the Bridge", || {
+            app.local_status()
+                .is_some_and(|status| status.report_failed == Some(ApiError::BridgeUnreachable))
+        })
+        .await;
+        down.store(false, Ordering::SeqCst);
+
+        assert!(!player.playing());
+        app.skip_local(Skip::Back15).await;
+        progress_becomes(&abs, &user, &episode, (25.0, false)).await;
+        assert_eq!(reports_sent(&log).await, 3);
+
+        clock.advance(REPORT_EVERY * 2);
+        assert_eq!(reports_sent(&log).await, 3);
+        assert_eq!(
+            abs.item_progress(&user, &episode).await,
+            Some((25.0, false))
+        );
+        assert!(!player.playing());
+    });
+}
+
 /// A report the Bridge answers with the Local session gone stops playback here, and the App
 /// says why: on Now playing for `no_local_session`; at Login, the session forgotten, for
 /// `session_invalid` and `api_key_rejected`. Whichever reported it: the timer, the lock
