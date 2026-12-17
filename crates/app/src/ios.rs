@@ -182,39 +182,11 @@ impl LocalPlayer for AvPlayer {
     }
 
     fn play(&self) {
-        on_main(|_| {
-            activate_session();
-            with_main(|main| {
-                if let Some(player) = &main.player {
-                    // `play` would play at 1.0×; a rate other than 0 plays at that rate.
-                    unsafe { player.setRate(main.speed()) };
-                }
-                main.playing = true;
-            });
-            update_now_playing(None);
-        });
+        on_main(|_| resume());
     }
 
     fn pause(&self) -> f64 {
-        on_main_sync(|| {
-            with_main(|main| {
-                if let Some(player) = &main.player {
-                    unsafe { player.pause() };
-                    // An item that never got ready (it failed to load) is at 0, not where it
-                    // was asked to start, and one still seeking is where it was: the position
-                    // kept stays then.
-                    let ready = unsafe { player.currentItem() }.is_some_and(|item| unsafe {
-                        item.status() == AVPlayerItemStatus::ReadyToPlay
-                    });
-                    if ready {
-                        main.position
-                            .observed(unsafe { player.currentTime().seconds() });
-                    }
-                }
-                main.playing = false;
-            });
-            update_now_playing(None);
-        });
+        on_main_sync(halt);
         self.position.get()
     }
 
@@ -242,6 +214,39 @@ impl LocalPlayer for AvPlayer {
     fn position(&self) -> f64 {
         self.position.get()
     }
+}
+
+/// Plays what is loaded at its speed: [`LocalPlayer::play`]'s work for the main thread.
+fn resume() {
+    activate_session();
+    with_main(|main| {
+        if let Some(player) = &main.player {
+            // `play` plays at AVPlayer's `defaultRate`, not the selected speed; a rate other
+            // than 0 plays at that rate.
+            unsafe { player.setRate(main.speed()) };
+        }
+        main.playing = true;
+    });
+    update_now_playing(None);
+}
+
+/// Pauses what is loaded: [`LocalPlayer::pause`]'s work for the main thread.
+fn halt() {
+    with_main(|main| {
+        if let Some(player) = &main.player {
+            unsafe { player.pause() };
+            // An item that never got ready (it failed to load) is at 0, not where it was asked
+            // to start, and one still seeking is where it was: the position kept stays then.
+            let ready = unsafe { player.currentItem() }
+                .is_some_and(|item| unsafe { item.status() == AVPlayerItemStatus::ReadyToPlay });
+            if ready {
+                main.position
+                    .observed(unsafe { player.currentTime().seconds() });
+            }
+        }
+        main.playing = false;
+    });
+    update_now_playing(None);
 }
 
 /// Runs `work` on the main queue, after what was asked of it before.
@@ -735,7 +740,7 @@ mod tests {
     };
     use tokio::sync::mpsc;
 
-    use super::{Landing, Position, apply_speed, init, loading, seeking, with_main};
+    use super::{Landing, Position, apply_speed, halt, init, loading, resume, seeking, with_main};
     use crate::local::{Media, Speed};
 
     thread_local! {
@@ -835,6 +840,37 @@ mod tests {
         land();
         apply_speed(Speed::X1_5);
         assert_eq!(now_playing(), (0.0, 0.0), "once the skip landed");
+    }
+
+    #[test]
+    fn avplayer_plays_at_the_selected_speed_at_start_and_on_resume() {
+        // A stream that never answers: nothing moves on its own.
+        let stream = TcpListener::bind("127.0.0.1:0").expect("a port");
+        let (events, _received) = mpsc::unbounded_channel();
+        let position = Position::default();
+        init(position.clone(), events);
+        // AVPlayer only asks for the main thread by convention; this test's thread is its own.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let media = Media {
+            url: format!(
+                "http://{}/stream.mp3",
+                stream.local_addr().expect("an address")
+            ),
+            start_at: 0.0,
+            title: "An Item".to_owned(),
+            artist: None,
+            artwork_url: None,
+            duration: Some(3600.0),
+            speed: Speed::X1_5,
+        };
+        let rate = || with_main(|main| unsafe { main.player.as_ref().expect("a player").rate() });
+
+        loading(&position, media)(mtm);
+        assert_eq!(rate(), Some(1.5), "at start");
+        halt();
+        assert_eq!(rate(), Some(0.0), "paused");
+        resume();
+        assert_eq!(rate(), Some(1.5), "on resume");
     }
 
     #[test]
