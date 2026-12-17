@@ -20,6 +20,9 @@ struct Lease {
     expires: Instant,
     seq: u32,
     renewals: usize,
+    /// Its renewals are answered 503, counted in `rejected`.
+    reject: bool,
+    rejected: usize,
 }
 
 #[derive(Debug)]
@@ -77,6 +80,19 @@ impl Events {
             .get(sid)
             .map_or(0, |lease| lease.renewals)
     }
+
+    pub(super) fn reject_renewals_of(&self, sid: &str, reject: bool) {
+        if let Some(lease) = self.lock().leases.get_mut(sid) {
+            lease.reject = reject;
+        }
+    }
+
+    pub(super) fn rejected_renewals_of(&self, sid: &str) -> usize {
+        self.lock()
+            .leases
+            .get(sid)
+            .map_or(0, |lease| lease.rejected)
+    }
 }
 
 pub(super) async fn subscribe(
@@ -104,6 +120,10 @@ pub(super) async fn subscribe(
         if lease.player != served.uuid || lease.topology != uri.path().contains("ZoneGroupTopology")
         {
             return StatusCode::PRECONDITION_FAILED.into_response();
+        }
+        if lease.reject {
+            lease.rejected += 1;
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
         }
         lease.expires = expires;
         lease.renewals += 1;
@@ -135,6 +155,8 @@ pub(super) async fn subscribe(
                 expires,
                 seq: 0,
                 renewals: 0,
+                reject: false,
+                rejected: 0,
             },
         );
         sid

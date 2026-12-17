@@ -677,9 +677,10 @@ impl<S: Store> AppApi<S> {
             listen: self.listen,
             path: stream_token.path(&file.name),
         };
-        // Validate the Group before waiting for the turn, with its own bounded read.
-        // Playback resolves it again; only that snapshot baselines the new Handoff.
-        let groups = tokio::time::timeout(sonos::CONTROL_TIMEOUT, self.sonos.topology())
+        // Validate the Group before waiting for the turn, with its own bounded read (an
+        // incomplete one too: it isn't authoritative). Playback resolves it again; only that
+        // snapshot baselines the new Handoff.
+        let (groups, _) = tokio::time::timeout(sonos::CONTROL_TIMEOUT, self.sonos.topology())
             .await
             .map_err(|_| {
                 tracing::warn!(group, "topology for a Handoff start timed out");
@@ -798,7 +799,7 @@ impl<S: Store> AppApi<S> {
             // The replaced Handoff, if any, is gone: so is its supervision.
             supervisors.stop(&handoff.group);
             // The stream answers from here on: the Group may fetch it as soon as it is told.
-            let played = match sonos.play(&handoff.group, &target).await {
+            let (played, complete) = match sonos.play(&handoff.group, &target).await {
                 Ok(played) => played,
                 Err(error) => {
                     tracing::warn!(group = handoff.group, %error, "a Group did not start a Handoff");
@@ -850,7 +851,9 @@ impl<S: Store> AppApi<S> {
                 });
                 return Err(sonos_error(error));
             }
-            let members = played.members.into_iter().map(|member| member.id).collect();
+            // An incomplete topology's membership is no baseline: the supervisor takes the
+            // first complete one instead.
+            let members = complete.then(|| played.members.into_iter().map(|member| member.id).collect());
             supervisors.start(&handoff, stream, known_length(length), position, members);
             tracing::info!(
                 group = handoff.group,
@@ -1567,6 +1570,12 @@ impl<S: Store> Controls<S> {
         control: Control,
         finalized: Option<store::StreamId>,
     ) -> Result<(Playback, Option<Duration>), ApiError> {
+        // Before any Sonos call: its supervisor names only the Group's current Handoff, which
+        // a Group that can't be read must not turn into a Sonos error.
+        if finalized.is_some() {
+            tracing::info!(group, ?control, "a control for a Handoff ended by Takeover");
+            return Err(ApiError::NoHandoff);
+        }
         let mut group_time = Budget(sonos::CONTROL_TIMEOUT);
         let mut library_time = Budget(CONTROL_LIBRARY_SERVER_TIME);
         let playback = self.playback(group, &mut group_time).await?;
@@ -1575,10 +1584,6 @@ impl<S: Store> Controls<S> {
             || matches!(control, Control::Skip(_));
         let controlled = async {
             let found = self.playing_handoff(group, &playback).await?;
-            if finalized == Some(found.stream) {
-                tracing::info!(group, ?control, "a control for a Handoff ended by Takeover");
-                return Err(ApiError::NoHandoff);
-            }
             let duration = told_length(&playback);
             let position = playback.position.map(|position| position.as_secs_f64());
             let asked = match control {
@@ -1731,6 +1736,11 @@ impl<S: Store> Controls<S> {
             self.sonos.seek(group, target),
         )
         .await?;
+        // A source selected outside the App while the Seek was on its way may have taken it:
+        // its target is the Handoff's only if the Group still plays the Handoff's stream.
+        // Nothing undoes a Seek the player already applied.
+        let after = self.playback(group, &mut group_time).await?;
+        ensure_plays(group, &after, &found.stream)?;
         let acting = match acting {
             Some(acting) => acting,
             None => {

@@ -560,3 +560,200 @@ async fn a_rejected_renewal_resubscribes_with_a_callback() {
         .unwrap()
         .unwrap();
 }
+
+/// A 503 on the first renewal of a 2 s lease, 70 ms before it expires, still leaves time for
+/// a retry under the same SID: it comes before the expiry (no scheduler floor pushes it past
+/// it), and the SID keeps delivering past the original grant.
+#[tokio::test]
+async fn a_late_transient_renewal_failure_retries_before_the_lease_expires() {
+    const PATH: &str = "/MediaRenderer/AVTransport/Event";
+    const SID: &str = "uuid:transport";
+    let lease_clock = clock::ManualClock::new();
+    let start = clock::Clock::now(&lease_clock);
+    // Each transport request: when on the lease clock, and whether it renewed by SID.
+    let requests = Arc::new(Mutex::new(Vec::<(Duration, bool)>::new()));
+    let (release, released) = tokio::sync::watch::channel(false);
+    let (seen, time) = (Arc::clone(&requests), lease_clock.clone());
+    let (player, _player) = serve(Router::new().fallback(any(
+        move |uri: Uri, headers: HeaderMap| {
+            let (seen, time, mut released) = (Arc::clone(&seen), time.clone(), released.clone());
+            async move {
+                let renewal = headers.contains_key("sid");
+                let mut answer = HeaderMap::new();
+                answer.insert("timeout", "Second-2".parse().unwrap());
+                if uri.path() != PATH {
+                    answer.insert("sid", "uuid:topology".parse().unwrap());
+                    return (StatusCode::OK, answer);
+                }
+                let first_renewal = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push((clock::Clock::now(&time) - start, renewal));
+                    renewal && seen.iter().filter(|(_, sid)| *sid).count() == 1
+                };
+                if first_renewal {
+                    released.wait_for(|released| *released).await.unwrap();
+                    return (StatusCode::SERVICE_UNAVAILABLE, HeaderMap::new());
+                }
+                answer.insert("sid", SID.parse().unwrap());
+                (StatusCode::OK, answer)
+            }
+        },
+    )))
+    .await;
+    let advertised = vec![("RINCON_FAKE00000101400".to_owned(), player)];
+    let (discovery, _ssdp) = ssdp(Arc::new(Mutex::new(advertised))).await;
+    let upnp = sonos::Upnp::start(discovery, Arc::new(clock::SystemClock));
+    let _events = upnp.events(
+        "127.0.0.1:3000".parse().unwrap(),
+        Arc::new(lease_clock.clone()),
+    );
+    let body = r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"/>"#;
+    until("the transport lease was never granted", || {
+        upnp.notify(SID, 0, body) != Notification::UnknownSubscription
+    })
+    .await;
+    // t = 1 s: the renewal is due, and held.
+    lease_clock.advance(Duration::from_secs(1));
+    until("the renewal never came", || {
+        requests.lock().unwrap().len() == 2
+    })
+    .await;
+    // t = 1.93 s: it fails, 70 ms before the lease expires.
+    lease_clock.advance(Duration::from_millis(930));
+    release.send(true).unwrap();
+    // Time moves in 5 ms steps, but never to the expiry at 2 s.
+    let at = std::cell::Cell::new(Duration::from_millis(1930));
+    until("no retry came before the lease expired", || {
+        if at.get() < Duration::from_millis(1995) {
+            lease_clock.advance(Duration::from_millis(5));
+            at.set(at.get() + Duration::from_millis(5));
+        }
+        requests.lock().unwrap().len() == 3
+    })
+    .await;
+    let requests = requests.lock().unwrap().clone();
+    assert!(
+        requests[2].1 && requests[2].0 < Duration::from_secs(2),
+        "the retry was not a renewal before the expiry: {requests:?}"
+    );
+    // Past the original expiry: the same SID still delivers once the renewal is taken.
+    lease_clock.advance(Duration::from_millis(100));
+    until("the renewed SID stopped delivering", || {
+        upnp.notify(SID, 1, body) != Notification::UnknownSubscription
+    })
+    .await;
+}
+
+/// A same-SID renewal keeps the lease's sequence and source values: a replay from before it
+/// is still ignored, and an unchanged source told again wakes nothing. A fresh grant whose
+/// first notification reached the Bridge before the SUBSCRIBE response (refused then, its
+/// SID unknown) wakes reconciliation itself.
+#[tokio::test]
+async fn a_renewal_keeps_sequence_and_values_and_a_fresh_grant_covers_an_early_callback() {
+    const PATH: &str = "/MediaRenderer/AVTransport/Event";
+    const SID: &str = "uuid:transport";
+    let change = |uri: &str| {
+        format!(
+            r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><LastChange>&lt;Event xmlns="urn:schemas-upnp-org:metadata-1-0/AVT/"&gt;&lt;InstanceID val="0"&gt;&lt;AVTransportURI val="{uri}"/&gt;&lt;/InstanceID&gt;&lt;/Event&gt;</LastChange></e:property></e:propertyset>"#
+        )
+    };
+    let early_body = change("http://bridge/early.mp3");
+    // The fresh transport grant waits for `release`, then notifies the callback first, as a
+    // publisher may, and records the Bridge's answer, before answering itself.
+    let (release, released) = tokio::sync::watch::channel(false);
+    let early = Arc::new(Mutex::new(None::<StatusCode>));
+    let renewals = Arc::new(AtomicUsize::new(0));
+    let (notified, renewed) = (Arc::clone(&early), Arc::clone(&renewals));
+    let (player, _player) = serve(Router::new().fallback(any(
+        move |uri: Uri, headers: HeaderMap| {
+            let (notified, renewed, mut released) = (
+                Arc::clone(&notified),
+                Arc::clone(&renewed),
+                released.clone(),
+            );
+            let early_body = early_body.clone();
+            async move {
+                let mut answer = HeaderMap::new();
+                answer.insert("timeout", "Second-2".parse().unwrap());
+                if uri.path() != PATH {
+                    answer.insert("sid", "uuid:topology".parse().unwrap());
+                    return (StatusCode::OK, answer);
+                }
+                if headers.contains_key("sid") {
+                    renewed.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    released.wait_for(|released| *released).await.unwrap();
+                    let callback = headers["callback"].to_str().unwrap();
+                    let callback = &callback[1..callback.len() - 1];
+                    let status = reqwest::Client::new()
+                        .request(reqwest::Method::from_bytes(b"NOTIFY").unwrap(), callback)
+                        .header("sid", SID)
+                        .body(early_body)
+                        .send()
+                        .await
+                        .unwrap()
+                        .status();
+                    *notified.lock().unwrap() = Some(status);
+                }
+                answer.insert("sid", SID.parse().unwrap());
+                (StatusCode::OK, answer)
+            }
+        },
+    )))
+    .await;
+    let advertised = vec![("RINCON_FAKE00000101400".to_owned(), player)];
+    let (discovery, _ssdp) = ssdp(Arc::new(Mutex::new(advertised))).await;
+    let upnp = Arc::new(sonos::Upnp::start(discovery, Arc::new(clock::SystemClock)));
+    let (listen, _callback) = serve(
+        Router::new()
+            .fallback(any(callback))
+            .with_state(Arc::clone(&upnp)),
+    )
+    .await;
+    let lease_clock = clock::ManualClock::new();
+    let mut events = upnp.events(listen, Arc::new(lease_clock.clone()));
+    // The topology lease's own fresh grant wakes first; the transport grant is still held.
+    tokio::time::timeout(Duration::from_secs(10), events.changed())
+        .await
+        .expect("the topology grant never woke reconciliation")
+        .unwrap();
+    assert!(!events.has_changed().unwrap());
+    release.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(10), events.changed())
+        .await
+        .expect("a fresh grant after an early callback never woke reconciliation")
+        .unwrap();
+    assert_eq!(
+        *early.lock().unwrap(),
+        Some(StatusCode::PRECONDITION_FAILED),
+        "the early callback was not refused before the grant"
+    );
+    // Sequence 5 tells the old stream.
+    let old = change("http://bridge/old.mp3");
+    assert_eq!(upnp.notify(SID, 5, &old), Notification::Accepted);
+    events.borrow_and_update();
+    // t = 1 s: renewed under the same SID; t = 2.5 s: past the original grant.
+    lease_clock.advance(Duration::from_secs(1));
+    until("the lease was never renewed", || {
+        renewals.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    lease_clock.advance(Duration::from_millis(1500));
+    let mut replay = Notification::UnknownSubscription;
+    until("the renewed lease was never taken", || {
+        replay = upnp.notify(SID, 5, &old);
+        replay != Notification::UnknownSubscription
+    })
+    .await;
+    assert_eq!(replay, Notification::Ignored, "renewal reset the sequence");
+    assert_eq!(upnp.notify(SID, 6, &old), Notification::Accepted);
+    assert!(
+        !events.has_changed().unwrap(),
+        "renewal forgot the source value: an unchanged one woke reconciliation"
+    );
+    assert_eq!(
+        upnp.notify(SID, 7, &change("http://external/other.mp3")),
+        Notification::Accepted
+    );
+    assert!(events.has_changed().unwrap());
+}

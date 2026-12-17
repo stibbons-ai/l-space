@@ -142,7 +142,7 @@ impl Upnp {
         self.shared.groups(deadline).await
     }
 
-    async fn play(&self, group: &str, stream: &Stream) -> Result<Group, Error> {
+    async fn play(&self, group: &str, stream: &Stream) -> Result<(Group, bool), Error> {
         let deadline = tokio::time::Instant::now() + PLAY_TIMEOUT;
         self.shared.play(group, stream, deadline).await
     }
@@ -172,13 +172,13 @@ impl Drop for Upnp {
 }
 
 impl Sonos for Upnp {
-    fn topology(&self) -> BoxFuture<'_, Result<Vec<Group>, Error>> {
+    fn topology(&self) -> BoxFuture<'_, Result<(Vec<Group>, bool), Error>> {
         Box::pin(async {
-            let (_, topology) = self
+            let (_, topology, complete) = self
                 .shared
                 .topology_by(tokio::time::Instant::now() + CONTROL_TIMEOUT)
                 .await?;
-            Ok(topology.iter().filter_map(visible).collect())
+            Ok((topology.iter().filter_map(visible).collect(), complete))
         })
     }
     fn events(&self, listen: SocketAddr, clock: Arc<dyn Clock>) -> watch::Receiver<u64> {
@@ -217,7 +217,7 @@ impl Sonos for Upnp {
         &'a self,
         group: &'a str,
         stream: &'a Stream,
-    ) -> BoxFuture<'a, Result<Group, Error>> {
+    ) -> BoxFuture<'a, Result<(Group, bool), Error>> {
         Box::pin(self.play(group, stream))
     }
 
@@ -364,7 +364,7 @@ impl Shared {
     /// Every Group, if the topology could be read by `deadline`. A Group whose coordinator
     /// didn't tell its playback by then is listed without what it didn't tell.
     async fn groups(&self, deadline: tokio::time::Instant) -> Result<Vec<Group>, Error> {
-        let (players, topology) = self.topology_by(deadline).await?;
+        let (players, topology, _) = self.topology_by(deadline).await?;
         let mut groups = join_all(topology.iter().filter_map(visible).map(|group| {
             // Only an address a player announced for itself: the topology's could point anywhere.
             let coordinator = players.get(&group.id).copied();
@@ -375,12 +375,13 @@ impl Shared {
         Ok(groups)
     }
 
-    /// The players known now (by UUID) and the Group topology, read by `deadline`; no
-    /// topology when a working search found no player.
+    /// The players known now (by UUID) and the Group topology, read by `deadline`, and whether
+    /// it left nothing out ([`xml::zone_groups`]); no topology when a working search found no
+    /// player, which is complete.
     async fn topology_by(
         &self,
         deadline: tokio::time::Instant,
-    ) -> Result<(BTreeMap<String, SocketAddr>, Vec<ZoneGroup>), Error> {
+    ) -> Result<(BTreeMap<String, SocketAddr>, Vec<ZoneGroup>, bool), Error> {
         // Without a first search, an empty list would only mean "not searched yet".
         let mut searched = self.searched.subscribe();
         if tokio::time::timeout_at(deadline, searched.wait_for(|searched| *searched))
@@ -404,7 +405,7 @@ impl Shared {
                 return if known.search_failed {
                     Err(Error::SearchFailed)
                 } else {
-                    Ok((players, Vec::new()))
+                    Ok((players, Vec::new(), true))
                 };
             }
             let candidates = candidates(&players, &known.ranks);
@@ -415,9 +416,9 @@ impl Shared {
             tracing::warn!("no Sonos player told the Group topology in time");
             return Err(Error::Unreachable);
         };
-        let (from, topology) = topology?;
+        let (from, (topology, complete)) = topology?;
         self.known().ranks = ranks(&from, &topology);
-        Ok((players, topology))
+        Ok((players, topology, complete))
     }
 
     /// The address of Group `group`'s coordinator, as the topology read by `deadline` names it
@@ -427,7 +428,7 @@ impl Shared {
         group: &str,
         deadline: tokio::time::Instant,
     ) -> Result<SocketAddr, Error> {
-        let (players, topology) = self.topology_by(deadline).await?;
+        let (players, topology, _) = self.topology_by(deadline).await?;
         let known = topology
             .iter()
             .any(|zone| zone.coordinator == group && visible(zone).is_some());
@@ -466,14 +467,15 @@ impl Shared {
 
     /// Has Group `group` play `stream` from its start, by `deadline`: its coordinator, as the
     /// topology read now names it, is given the stream's URL (`SetAVTransportURI`, without
-    /// metadata) and told to play. Returns the Group snapshot used to resolve it.
+    /// metadata) and told to play. Returns the Group snapshot used to resolve it, and whether
+    /// the topology it came from left nothing out.
     async fn play(
         &self,
         group: &str,
         stream: &Stream,
         deadline: tokio::time::Instant,
-    ) -> Result<Group, Error> {
-        let (players, topology) = self.topology_by(deadline).await?;
+    ) -> Result<(Group, bool), Error> {
+        let (players, topology, complete) = self.topology_by(deadline).await?;
         let snapshot = topology
             .iter()
             .find(|zone| zone.coordinator == group)
@@ -514,7 +516,7 @@ impl Shared {
         )
         .await?;
         call("Play", &[("Speed", "1")]).await?;
-        Ok(snapshot)
+        Ok((snapshot, complete))
     }
 
     /// What Group `group` plays, as its coordinator tells it by `deadline`: its transport
@@ -589,13 +591,14 @@ impl Shared {
             .map(drop)
     }
 
-    /// The Group topology and the UUID of the player that told it, asking `candidates` (UUID,
-    /// address) in order. Every player knows the whole household's. The next player is asked
-    /// as soon as one fails, or after [`STAGGER`] if the one asked last hasn't answered yet.
+    /// The UUID of the player that told the Group topology, the topology, and whether it left
+    /// nothing out, asking `candidates` (UUID, address) in order. Every player knows the whole
+    /// household's. The next player is asked as soon as one fails, or after [`STAGGER`] if the
+    /// one asked last hasn't answered yet.
     async fn topology(
         &self,
         candidates: &[(String, SocketAddr)],
-    ) -> Result<(String, Vec<ZoneGroup>), Error> {
+    ) -> Result<(String, (Vec<ZoneGroup>, bool)), Error> {
         let mut asked = FuturesUnordered::new();
         let mut next = candidates.iter();
         loop {
@@ -616,7 +619,7 @@ impl Shared {
         }
     }
 
-    async fn zone_groups(&self, player: SocketAddr) -> Result<Vec<ZoneGroup>, CallError> {
+    async fn zone_groups(&self, player: SocketAddr) -> Result<(Vec<ZoneGroup>, bool), CallError> {
         let answer = soap::call(
             &self.http,
             player,
@@ -1452,7 +1455,7 @@ mod tests {
             discovery: tokio::spawn(async {}).abort_handle(),
             event_task: Mutex::new(None),
         };
-        assert_eq!(Sonos::topology(&upnp).await.unwrap().len(), 1);
+        assert_eq!(Sonos::topology(&upnp).await.unwrap().0.len(), 1);
         let mut hints = upnp.shared.events.changed.subscribe();
         clock.advance(EXPIRY + Duration::from_secs(1));
         upnp.shared
@@ -1460,11 +1463,11 @@ mod tests {
             .changed
             .send_modify(|version| *version += 1);
         hints.changed().await.unwrap();
-        assert_eq!(Sonos::topology(&upnp).await, Ok(Vec::new()));
+        assert_eq!(Sonos::topology(&upnp).await, Ok((Vec::new(), true)));
         // Discovery recovers: current topology is available again.
         upnp.shared
             .saw(Ok(ssdp::search(household.ssdp()).await.unwrap()));
-        assert_eq!(Sonos::topology(&upnp).await.unwrap().len(), 1);
+        assert_eq!(Sonos::topology(&upnp).await.unwrap().0.len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

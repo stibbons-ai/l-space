@@ -16,13 +16,21 @@ const SERVICES: [&str; 2] = [
     "/ZoneGroupTopology/Event",
 ];
 const RETRY: Duration = Duration::from_secs(5);
+/// The soonest a failed attempt for a live lease is retried: a lease with less than twice
+/// this left gets no retry under its SID, so failures can't spin as it nears expiry.
+const MIN_RETRY: Duration = Duration::from_millis(10);
 const MAX_ATTEMPTS: usize = 32;
+
+/// The source-identifying values a notification may carry: `ZoneGroupState` or
+/// `AVTransportURI`, and `CurrentTrackURI`. Each is tracked on its own; one a partial
+/// LastChange omits keeps its last value.
+type Values = [Option<String>; 2];
 
 struct Subscription {
     sid: String,
     sequence: Option<u32>,
     expires: Option<Instant>,
-    value: Option<String>,
+    value: Values,
 }
 
 impl std::fmt::Debug for Subscription {
@@ -80,12 +88,12 @@ impl Events {
             return Notification::Ignored;
         }
         subscription.sequence = Some(seq);
-        let value = event_value(&document);
-        let changed = value
-            .as_ref()
-            .is_some_and(|value| subscription.value.as_ref() != Some(value));
-        if value.is_some() {
-            subscription.value = value;
+        let mut changed = false;
+        for (known, told) in subscription.value.iter_mut().zip(event_value(&document)) {
+            if told.is_some() && *known != told {
+                changed = true;
+                *known = told;
+            }
         }
         drop(subscriptions);
         if changed {
@@ -97,31 +105,34 @@ impl Events {
 
 /// Ignore volume, position and transport-only notifications, not a time window. A source
 /// change concurrent with a Bridge control still changes its URI and wakes reconciliation.
-fn event_value(document: &roxmltree::Document<'_>) -> Option<String> {
+fn event_value(document: &roxmltree::Document<'_>) -> Values {
     if let Some(topology) = document
         .descendants()
         .find(|node| node.has_tag_name("ZoneGroupState"))
     {
-        return topology.text().map(str::to_owned);
+        return [topology.text().map(str::to_owned), None];
     }
-    let change = document
+    let Some(change) = document
         .descendants()
-        .find(|node| node.has_tag_name("LastChange"))?
-        .text()?;
-    let change = crate::xml::parse(change).ok()?;
-    let instance = change
+        .find(|node| node.has_tag_name("LastChange"))
+        .and_then(|node| node.text())
+        .and_then(|change| crate::xml::parse(change).ok())
+    else {
+        return [None, None];
+    };
+    let Some(instance) = change
         .descendants()
-        .find(|node| node.has_tag_name("InstanceID") && node.attribute("val") == Some("0"))?;
-    instance
-        .children()
-        .find(|node| node.has_tag_name("AVTransportURI"))
-        .or_else(|| {
-            instance
-                .children()
-                .find(|node| node.has_tag_name("CurrentTrackURI"))
-        })?
-        .attribute("val")
-        .map(str::to_owned)
+        .find(|node| node.has_tag_name("InstanceID") && node.attribute("val") == Some("0"))
+    else {
+        return [None, None];
+    };
+    ["AVTransportURI", "CurrentTrackURI"].map(|name| {
+        instance
+            .children()
+            .find(|node| node.has_tag_name(name))?
+            .attribute("val")
+            .map(str::to_owned)
+    })
 }
 
 /// An infinite grant has neither an expiration nor a renewal deadline.
@@ -207,17 +218,13 @@ pub(super) async fn run(shared: Arc<Shared>, listen: SocketAddr, clock: Arc<dyn 
             );
         }
         ready.sort_unstable();
-        if attempts.len() == MAX_ATTEMPTS
-            && let Some((false, Some(expires), _, _)) = ready.first()
-            && let Some((handle, _)) = running
-                .values()
-                .map(|(handle, deadline)| (handle, live(*deadline)))
-                .filter(|(_, deadline)| deadline.is_none_or(|deadline| deadline > *expires))
-                .max_by_key(|(_, deadline)| (deadline.is_none(), *deadline))
-        {
-            handle.abort();
+        let first = ready.first().and_then(|(_, expires, _, _)| *expires);
+        let leases = running.iter().map(|(key, (_, deadline))| (*key, *deadline));
+        let (victim, admitted) = admit(first, leases, attempts.len(), now);
+        if let Some(victim) = victim {
+            running[&victim].0.abort();
         }
-        for (_, expires, _, key) in ready.iter().copied().take(MAX_ATTEMPTS - attempts.len()) {
+        for (_, expires, _, key) in ready.iter().copied().take(admitted) {
             let shared = Arc::clone(&shared);
             let clock = Arc::clone(&clock);
             let handle = attempts.spawn(async move {
@@ -258,9 +265,35 @@ pub(super) async fn run(shared: Arc<Shared>, listen: SocketAddr, clock: Arc<dyn 
                     *at = next;
                 }
             }
-            () = clock.sleep_until(next.max(clock.now() + Duration::from_millis(100))) => {}
+            // Every `next` is in the future; spacing comes from the schedules themselves
+            // ([`retry_within`], renewal at half a lease), so no floor here can push a live
+            // lease's retry past its expiry.
+            () = clock.sleep_until(next) => {}
         }
     }
+}
+
+/// What a scheduling pass may do with `in_flight` attempts running, `running` (key, lease
+/// expiry) among them, the earliest due attempt renewing a live lease expiring at `first`
+/// (if it does): the attempt to cancel, and how many due attempts may start. A cancelled
+/// attempt holds its slot until it is joined, so starts never take the pool past
+/// [`MAX_ATTEMPTS`]. Only a full pool cancels, and only one without a live lease, else the
+/// latest-expiring one that expires after `first`.
+fn admit<K: Copy>(
+    first: Option<Instant>,
+    running: impl Iterator<Item = (K, Option<Instant>)>,
+    in_flight: usize,
+    now: Instant,
+) -> (Option<K>, usize) {
+    let admitted = MAX_ATTEMPTS.saturating_sub(in_flight);
+    let victim = first.filter(|_| admitted == 0).and_then(|first| {
+        running
+            .map(|(key, deadline)| (key, deadline.filter(|deadline| *deadline > now)))
+            .filter(|(_, deadline)| deadline.is_none_or(|deadline| deadline > first))
+            .max_by_key(|(_, deadline)| (deadline.is_none(), *deadline))
+            .map(|(key, _)| key)
+    });
+    (victim, admitted)
 }
 
 /// One bounded request for an endpoint; `run` keeps one per endpoint and owns the JoinSet
@@ -360,8 +393,9 @@ async fn subscribe(
                 .remove(&(addr, path))
                 .filter(|previous| previous.sid == new_sid);
             let fresh = previous.is_none();
-            let (sequence, value) =
-                previous.map_or((None, None), |previous| (previous.sequence, previous.value));
+            let (sequence, value) = previous.map_or((None, Values::default()), |previous| {
+                (previous.sequence, previous.value)
+            });
             subscriptions.insert(
                 (addr, path),
                 Subscription {
@@ -419,12 +453,15 @@ async fn subscribe(
     }
 }
 
-/// How soon to retry an attempt for a lease expiring at `expires`: within what is left of it
-/// while live (at most [`RETRY`]), so the retry can still renew it; at [`RETRY`] otherwise.
+/// How soon to retry an attempt for a lease expiring at `expires`: halfway through what is
+/// left of it while live (at most [`RETRY`]), so the retry can still renew it; at [`RETRY`]
+/// otherwise, or once that would be sooner than [`MIN_RETRY`].
 fn retry_within(expires: Option<Instant>, now: Instant) -> Duration {
     expires
         .filter(|expires| *expires > now)
-        .map_or(RETRY, |expires| RETRY.min((expires - now) / 2))
+        .map(|expires| RETRY.min((expires - now) / 2))
+        .filter(|retry| *retry >= MIN_RETRY)
+        .unwrap_or(RETRY)
 }
 
 #[cfg(test)]
@@ -440,7 +477,7 @@ mod tests {
             Subscription {
                 sid: "uuid:current".to_owned(),
                 sequence,
-                value: None,
+                value: Values::default(),
                 expires: Some(now + Duration::from_secs(60)),
             },
         );
@@ -457,7 +494,7 @@ mod tests {
             .values_mut()
             .next()
             .unwrap()
-            .value = Some("http://bridge/stream/secret-capability/file.mp3".to_owned());
+            .value[0] = Some("http://bridge/stream/secret-capability/file.mp3".to_owned());
         let rendered = format!("{events:?}");
         assert!(!rendered.contains("uuid:current"));
         assert!(!rendered.contains("secret-capability"));
@@ -551,6 +588,101 @@ mod tests {
         assert!(!changed.has_changed().unwrap());
     }
 
+    /// A combined LastChange whose selected source is unchanged but whose track changed wakes
+    /// reconciliation; a partial one omitting the track keeps the track last told.
+    #[test]
+    fn a_changed_track_wakes_though_the_selected_source_is_unchanged() {
+        let now = Instant::now();
+        let events = subscribed(now, None);
+        let body = |fields: &str| {
+            format!(
+                r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"><e:property><LastChange>&lt;Event xmlns="urn:schemas-upnp-org:metadata-1-0/AVT/"&gt;&lt;InstanceID val="0"&gt;{fields}&lt;/InstanceID&gt;&lt;/Event&gt;</LastChange></e:property></e:propertyset>"#
+            )
+        };
+        let both = |track: &str| {
+            body(&format!(
+                r#"&lt;AVTransportURI val="x-rincon-queue:RINCON_1#0"/&gt;&lt;CurrentTrackURI val="{track}"/&gt;"#
+            ))
+        };
+        assert_eq!(
+            events.notify("uuid:current", 0, &both("http://bridge/old.mp3"), now),
+            Notification::Accepted
+        );
+        let mut changed = events.changed.subscribe();
+        // Only the source told, unchanged: the track it omits is kept.
+        let source = body(r#"&lt;AVTransportURI val="x-rincon-queue:RINCON_1#0"/&gt;"#);
+        assert_eq!(
+            events.notify("uuid:current", 1, &source, now),
+            Notification::Accepted
+        );
+        assert!(!changed.has_changed().unwrap());
+        assert_eq!(
+            events.notify("uuid:current", 2, &both("http://bridge/old.mp3"), now),
+            Notification::Accepted
+        );
+        assert!(!changed.has_changed().unwrap());
+        assert_eq!(
+            events.notify("uuid:current", 3, &both("http://external/other.mp3"), now),
+            Notification::Accepted
+        );
+        assert!(changed.has_changed().unwrap());
+        changed.borrow_and_update();
+        // Only the track told, the one last told: nothing changed.
+        let track = body(r#"&lt;CurrentTrackURI val="http://external/other.mp3"/&gt;"#);
+        assert_eq!(
+            events.notify("uuid:current", 4, &track, now),
+            Notification::Accepted
+        );
+        assert!(!changed.has_changed().unwrap());
+    }
+
+    /// A failed attempt for a live lease retries halfway through what is left, however
+    /// little, down to [`MIN_RETRY`]; below that, and without a live lease, at [`RETRY`].
+    #[test]
+    fn a_live_lease_is_retried_within_what_is_left_of_it_but_never_spins() {
+        let now = Instant::now();
+        let ms = Duration::from_millis;
+        assert_eq!(retry_within(Some(now + ms(70)), now), ms(35));
+        assert_eq!(retry_within(Some(now + ms(60_000)), now), RETRY);
+        assert_eq!(retry_within(Some(now + ms(20)), now), MIN_RETRY);
+        assert_eq!(retry_within(Some(now + ms(19)), now), RETRY);
+        assert_eq!(retry_within(Some(now), now), RETRY);
+        assert_eq!(retry_within(None, now), RETRY);
+    }
+
+    /// A full pool of 32 admits no 33rd attempt, even while it cancels one (that slot is
+    /// freed only once the cancelled attempt is joined); a due renewal cancels an attempt
+    /// without a live lease first, else the latest-expiring live one after it, and never one
+    /// for an earlier-expiring lease.
+    #[test]
+    fn a_full_pool_admits_nothing_and_never_cancels_an_earlier_expiring_renewal() {
+        let now = Instant::now();
+        let at = |seconds| Some(now + Duration::from_secs(seconds));
+        let earlier: Vec<(usize, Option<Instant>)> = (0..32).map(|key| (key, at(8))).collect();
+        // A later-expiring lease's renewal comes due: it cancels nothing, and can't start.
+        assert_eq!(admit(at(13), earlier.iter().copied(), 32, now), (None, 0));
+        // Nor can an attempt without a live lease.
+        assert_eq!(admit(None, earlier.iter().copied(), 32, now), (None, 0));
+        // An equally expiring one doesn't either.
+        assert_eq!(admit(at(8), earlier.iter().copied(), 32, now), (None, 0));
+        // An earlier-expiring one cancels the latest-expiring, still admitting none yet.
+        let mut mixed = earlier.clone();
+        mixed[3].1 = at(20);
+        mixed[5].1 = at(15);
+        assert_eq!(admit(at(6), mixed.iter().copied(), 32, now), (Some(3), 0));
+        // An attempt without a live lease (never granted, or lapsed) goes first.
+        mixed[7].1 = None;
+        mixed[9].1 = Some(now);
+        let (victim, admitted) = admit(at(6), mixed.iter().copied(), 32, now);
+        assert!(matches!(victim, Some(7 | 9)), "{victim:?}");
+        assert_eq!(admitted, 0);
+        // Below the limit nothing is cancelled and only free slots are admitted.
+        assert_eq!(
+            admit(at(6), mixed[..30].iter().copied(), 30, now),
+            (None, 2)
+        );
+    }
+
     #[test]
     fn infinite_grant_keeps_a_live_subscription_without_a_renewal_deadline() {
         let now = Instant::now();
@@ -564,7 +696,7 @@ mod tests {
             Subscription {
                 sid,
                 sequence: None,
-                value: None,
+                value: Values::default(),
                 expires: lifetime.map(|time| now + time),
             },
         );

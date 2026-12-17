@@ -49,17 +49,20 @@ pub trait Sonos: std::fmt::Debug + Send + Sync + 'static {
     /// An empty result after healthy discovery means no known players, not authoritative
     /// evidence that an active Group's membership changed. Failed discovery returns
     /// [`Error::SearchFailed`] only without unexpired known players; otherwise cached players
-    /// may still supply topology.
-    fn topology(&self) -> BoxFuture<'_, Result<Vec<Group>, Error>>;
+    /// may still supply topology. Also tells whether the read left nothing out: a Group or
+    /// member it couldn't parse makes it incomplete, and then neither a Group's absence nor a
+    /// smaller membership is evidence of a change.
+    fn topology(&self) -> BoxFuture<'_, Result<(Vec<Group>, bool), Error>>;
 
     /// Group `group` (its id) plays `stream` from its start, replacing what it played.
     /// Returns the membership snapshot used to resolve its coordinator before playback,
-    /// without transport or volume fields. Later topology changes are not part of this start.
+    /// without transport or volume fields, and whether the topology it came from left nothing
+    /// out ([`Sonos::topology`]). Later topology changes are not part of this start.
     fn play<'a>(
         &'a self,
         group: &'a str,
         stream: &'a Stream,
-    ) -> BoxFuture<'a, Result<Group, Error>>;
+    ) -> BoxFuture<'a, Result<(Group, bool), Error>>;
 
     /// What Group `group` plays now, as its coordinator tells it.
     fn playback<'a>(&'a self, group: &'a str) -> BoxFuture<'a, Result<Playback, Error>>;

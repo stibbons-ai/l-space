@@ -231,6 +231,10 @@ pub enum Fault {
     /// It answers `GetZoneGroupState` with no Group at all, as a valid answer, and everything
     /// else correctly.
     EmptyTopology,
+    /// Every player's `GetZoneGroupState` answer names it by a UUID that isn't a Sonos
+    /// player's (as a Group's coordinator and as a member), the rest of the document valid;
+    /// it answers everything else correctly.
+    MalformedTopology,
 }
 
 /// A fake Sonos household; dropping it stops every player.
@@ -652,6 +656,17 @@ impl Household {
         self.shared.events.lock().reject = reject;
     }
 
+    /// Whether renewals of lease `sid` (only those) are answered 503, recorded in
+    /// [`Self::rejected_renewals_of`]; the lease itself stays and keeps delivering.
+    pub fn reject_renewals_of(&self, sid: &str, reject: bool) {
+        self.shared.events.reject_renewals_of(sid, reject);
+    }
+
+    /// Renewals of lease `sid` answered 503 by [`Self::reject_renewals_of`]; 0 once it is gone.
+    pub fn rejected_renewals_of(&self, sid: &str) -> usize {
+        self.shared.events.rejected_renewals_of(sid)
+    }
+
     /// Successful GENA renewals received by the household.
     pub fn renewals(&self) -> usize {
         self.shared.events.lock().renewals
@@ -997,10 +1012,22 @@ impl HouseholdState {
                 coordinators.push(&player.group);
             }
         }
+        // As named in the document: malformed for a player with that fault.
+        let named = |uuid: &str| {
+            let malformed = self
+                .find(uuid)
+                .is_some_and(|player| player.fault == Fault::MalformedTopology);
+            if malformed {
+                format!("{uuid}!")
+            } else {
+                uuid.to_owned()
+            }
+        };
         let mut xml = String::from("<ZoneGroupState><ZoneGroups>");
         for coordinator in coordinators {
+            let name = named(coordinator);
             xml.push_str(&format!(
-                r#"<ZoneGroup Coordinator="{coordinator}" ID="{coordinator}:1">"#
+                r#"<ZoneGroup Coordinator="{name}" ID="{name}:1">"#
             ));
             let members = self
                 .players
@@ -1009,7 +1036,7 @@ impl HouseholdState {
             for player in members {
                 xml.push_str(&format!(
                     r#"<ZoneGroupMember UUID="{}" Location="{}" ZoneName="{}"{}/>"#,
-                    player.uuid,
+                    named(&player.uuid),
                     location(player.addr),
                     escape(&player.name),
                     if player.bonded_to.is_some() {
@@ -1255,7 +1282,8 @@ async fn control(State(served): State<Served>, headers: HeaderMap, request: Stri
             | Fault::RefuseSeekSlowPause(_)
             | Fault::FailGroupVolume
             | Fault::SlowTransport(_)
-            | Fault::EmptyTopology,
+            | Fault::EmptyTopology
+            | Fault::MalformedTopology,
         ) => false,
         // Removed from the household: as good as unplugged.
         None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
