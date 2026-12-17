@@ -169,9 +169,7 @@ impl Position {
 
 impl LocalPlayer for AvPlayer {
     fn load(&self, media: &Media) {
-        let number = self.position.load_at(media.start_at);
-        let loaded = media.clone();
-        on_main(move |mtm| load(mtm, loaded, number));
+        on_main(loading(&self.position, media.clone()));
         if let Some(url) = media.artwork_url.clone() {
             tokio::spawn(async move {
                 let Some(bytes) = crate::client::fetch(&url, CALL_TIMEOUT).await else {
@@ -221,19 +219,7 @@ impl LocalPlayer for AvPlayer {
     }
 
     fn seek(&self, position: f64) {
-        let number = self.position.seek_to(position);
-        let landed = self.position.clone();
-        on_main(move |_| {
-            with_main(|main| {
-                if let Some(player) = &main.player {
-                    let time = unsafe { CMTime::with_seconds(position, 1000) };
-                    landed.issued(number);
-                    unsafe { player.seekToTime_completionHandler(time, &landing(landed, number)) };
-                }
-            });
-            // AVPlayer seeks in the background: until then it still tells the old time.
-            update_now_playing(Some(position));
-        });
+        on_main(seeking(&self.position, position));
     }
 
     fn set_speed(&self, speed: Speed) {
@@ -519,6 +505,42 @@ fn activate_session() {
     }
 }
 
+/// A load of `media`, kept in `position`: the work for the main thread.
+fn loading(position: &Position, media: Media) -> impl FnOnce(MainThreadMarker) + Send + 'static {
+    let number = position.load_at(media.start_at);
+    move |mtm| load(mtm, media, number)
+}
+
+/// A seek of what is loaded to `at`, kept in `position`: the work for the main thread.
+fn seeking(position: &Position, at: f64) -> impl FnOnce(MainThreadMarker) + Send + 'static {
+    let number = position.seek_to(at);
+    let landed = position.clone();
+    move |_| {
+        with_main(|main| {
+            if let Some(player) = &main.player {
+                landed.issued(number);
+                submit_seek(player, at, &landing(landed, number));
+            }
+        });
+        // AVPlayer seeks in the background: until then it still tells the old time.
+        update_now_playing(Some(at));
+    }
+}
+
+/// Asks `player` to seek to `at`, calling `landed` once done. Tests hold the seek instead, to
+/// land it when they choose.
+fn submit_seek(player: &AVPlayer, at: f64, landed: &Landing) {
+    #[cfg(test)]
+    {
+        let _ = player;
+        tests::HELD.with_borrow_mut(|held| held.push((at, landed.clone())));
+    }
+    #[cfg(not(test))]
+    unsafe {
+        player.seekToTime_completionHandler(CMTime::with_seconds(at, 1000), landed);
+    }
+}
+
 /// Replaces what plays with `media`, playing from `media.start_at`; `number` is the load's
 /// ([`Position::load_at`]).
 fn load(mtm: MainThreadMarker, media: Media, number: u64) {
@@ -555,13 +577,8 @@ fn load(mtm: MainThreadMarker, media: Media, number: u64) {
         )
     };
     position.issued(number);
-    unsafe {
-        player.seekToTime_completionHandler(
-            CMTime::with_seconds(media.start_at, 1000),
-            &landing(position, number),
-        );
-        player.setRate(media.speed.rate());
-    }
+    submit_seek(&player, media.start_at, &landing(position, number));
+    unsafe { player.setRate(media.speed.rate()) };
     let item_observers = item.map(|item| observe_item(&item)).unwrap_or_default();
     let start_at = media.start_at;
     with_main(|main| {
@@ -577,11 +594,14 @@ fn load(mtm: MainThreadMarker, media: Media, number: u64) {
     update_now_playing(Some(start_at));
 }
 
+/// A seek's completion handler, told whether it finished.
+type Landing = RcBlock<dyn Fn(Bool)>;
+
 /// A seek's completion handler: tells `position` the seek of load `number` landed. AVPlayer
 /// answers `NO` for a seek that gave way to a later one, which is fine, and for one it
 /// cancelled (say, outside what it can seek to): if that was the newest, reports count from
 /// wherever AVPlayer plays, so it is logged.
-fn landing(position: Position, number: u64) -> RcBlock<dyn Fn(Bool)> {
+fn landing(position: Position, number: u64) -> Landing {
     RcBlock::new(move |finished: Bool| {
         if position.landed(number) && !finished.as_bool() {
             tracing::warn!(
@@ -703,10 +723,11 @@ fn apply_speed(speed: Speed) {
 /// aarch64-apple-ios-sim --no-run`, then `xcrun simctl spawn <device> <test binary>`.
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::net::TcpListener;
 
     use objc2::MainThreadMarker;
-    use objc2_core_media::CMTime;
+    use objc2::runtime::Bool;
     use objc2_foundation::NSNumber;
     use objc2_media_player::{
         MPNowPlayingInfoCenter, MPNowPlayingInfoPropertyElapsedPlaybackTime,
@@ -714,8 +735,24 @@ mod tests {
     };
     use tokio::sync::mpsc;
 
-    use super::{Position, apply_speed, init, load, with_main};
+    use super::{Landing, Position, apply_speed, init, loading, seeking, with_main};
     use crate::local::{Media, Speed};
+
+    thread_local! {
+        /// Seeks asked of AVPlayer, held unsubmitted: where each goes, and its completion.
+        pub(super) static HELD: RefCell<Vec<(f64, Landing)>> = const { RefCell::new(Vec::new()) };
+    }
+
+    /// Where the held seeks go.
+    fn held() -> Vec<f64> {
+        HELD.with_borrow(|held| held.iter().map(|(at, _)| *at).collect())
+    }
+
+    /// Has AVPlayer land the oldest held seek.
+    fn land() {
+        let (_, landed) = HELD.with_borrow_mut(|held| held.remove(0));
+        landed.call((Bool::YES,));
+    }
 
     /// The elapsed time and rate the lock screen and Control Center get.
     fn now_playing() -> (f64, f64) {
@@ -737,8 +774,8 @@ mod tests {
 
     #[test]
     fn a_speed_change_while_a_seek_is_on_its_way_keeps_the_seeks_position() {
-        // A stream that never answers: the item never gets ready, and AVPlayer completes a seek
-        // of it at once (seen on the Simulator), its time then being the seek's.
+        // A stream that never answers: the item never gets ready, so AVPlayer tells 0, and seeks
+        // are held, so none moves it: its time is never a seek's.
         let stream = TcpListener::bind("127.0.0.1:0").expect("a port");
         let (events, _received) = mpsc::unbounded_channel();
         let position = Position::default();
@@ -757,7 +794,7 @@ mod tests {
             duration: Some(3600.0),
             speed: Speed::Normal,
         };
-        load(mtm, media, position.load_at(120.0));
+        loading(&position, media)(mtm);
         let native = || {
             with_main(|main| unsafe {
                 main.player
@@ -768,27 +805,20 @@ mod tests {
             })
             .expect("set up")
         };
-        // A seek to `to` still on its way, with AVPlayer telling the time `from` before it, as a
-        // phone's AVPlayer does mid-seek: what the main thread keeps for a seek it asked for, and
-        // AVPlayer moved to `from` behind it.
-        let seeking = |from: f64, to: f64| {
-            let number = position.seek_to(to);
-            position.issued(number);
-            with_main(|main| unsafe {
-                let player = main.player.as_ref().expect("a player");
-                player.seekToTime(CMTime::with_seconds(from, 1000));
-            });
-            assert_eq!(native(), from, "AVPlayer tells the time before the seek");
-            number
-        };
 
-        // The start's seek.
-        seeking(0.0, 120.0);
+        // The start's seek, on its way.
+        assert_eq!(held(), [120.0], "the start's seek is asked of AVPlayer");
+        assert_eq!(native(), 0.0, "AVPlayer tells a time other than the start");
         apply_speed(Speed::X1_5);
         assert_eq!(now_playing(), (120.0, 1.5), "after the start");
+        land();
+        apply_speed(Speed::X1_5);
+        assert_eq!(now_playing(), (0.0, 1.5), "once the start landed");
 
-        // A skip's.
-        let number = seeking(120.0, 150.0);
+        // A skip's, alone on its way.
+        seeking(&position, 150.0)(mtm);
+        assert_eq!(held(), [150.0], "the skip's seek is asked of AVPlayer");
+        assert_eq!(native(), 0.0, "AVPlayer tells a time other than the skip's");
         apply_speed(Speed::X2);
         assert_eq!(now_playing(), (150.0, 2.0), "after a skip");
 
@@ -801,11 +831,10 @@ mod tests {
         let rate = with_main(|main| unsafe { main.player.as_ref().expect("a player").rate() });
         assert_eq!(rate, Some(0.0), "a speed change doesn't play a paused Item");
 
-        // Both seeks landed: AVPlayer's own time counts again.
-        assert!(!position.landed(number));
-        assert!(position.landed(number));
+        // The skip landed: AVPlayer's own time counts again.
+        land();
         apply_speed(Speed::X1_5);
-        assert_eq!(now_playing(), (120.0, 0.0), "once the seeks landed");
+        assert_eq!(now_playing(), (0.0, 0.0), "once the skip landed");
     }
 
     #[test]
