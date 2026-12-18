@@ -129,7 +129,9 @@ impl LibraryProxy {
         self.faults.hide_lengths.store(false, Ordering::SeqCst);
     }
 
-    /// Item lookups report these file lengths and their cumulative offsets.
+    /// Item lookups report these file lengths and their cumulative offsets; given more lengths
+    /// than an Item has files, it reports copies of its last file (each its own id and name)
+    /// for the rest.
     pub fn set_file_lengths(&self, lengths: &[f64]) {
         *self.faults.file_lengths.lock().expect("file lengths") = Some(lengths.to_vec());
     }
@@ -351,7 +353,15 @@ async fn forward(State(proxy): State<Proxy>, request: Request) -> Response {
         }
         if let Some(lengths) = lengths {
             let tracks = json["media"]["tracks"].as_array_mut().expect("audio files");
-            assert_eq!(tracks.len(), lengths.len());
+            assert!(tracks.len() <= lengths.len());
+            while tracks.len() < lengths.len() {
+                let mut copy = tracks.last().expect("an audio file").clone();
+                let n = tracks.len() + 1;
+                copy["index"] = serde_json::json!(n);
+                copy["ino"] = serde_json::json!(format!("copy-{n}"));
+                copy["metadata"]["filename"] = serde_json::json!(format!("{n:03} - Copy.wav"));
+                tracks.push(copy);
+            }
             let mut offset = 0.0;
             for (track, duration) in tracks.iter_mut().zip(lengths) {
                 track["duration"] = serde_json::json!(duration);

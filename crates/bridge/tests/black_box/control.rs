@@ -442,6 +442,65 @@ async fn the_length_known_at_the_start_bounds_a_skip_without_the_library_server(
 }
 
 #[tokio::test]
+async fn a_groups_own_length_bounds_a_skip() {
+    let abs = Audiobookshelf::shared();
+    let forwarder = Forwarder::to(abs.address()).await;
+    let setup = setup_on(Arc::clone(&abs), &forwarder.url()).await;
+    let api = setup.bridge.api();
+    let office = setup.office.uuid();
+    let episode = setup.episode(2);
+    setup.start(&episode, &setup.office).await;
+    let stream = setup.household.uri(&setup.office).unwrap();
+    // The Group reports a length of its own for the stream, shorter than the Item's 3960 s.
+    setup.household.play(
+        &setup.office,
+        FakeTrack {
+            uri: stream,
+            ..FakeTrack::new("Episode 3", seconds(700))
+        },
+    );
+    setup.clock.advance(seconds(100));
+
+    // With the Library Server down, "30 s forward" needs nothing from it: the Group skips,
+    // and nothing is written.
+    forwarder.stop().await;
+    assert_eq!(
+        api.skip_group(&setup.bobs, office, Skip::Forward30).await,
+        playback(TransportState::Playing, 130.0, 700.0)
+    );
+    assert_eq!(setup.position(&setup.office), seconds(130));
+    assert_eq!(setup.progress(&setup.alice, &episode).await, None);
+    forwarder.resume();
+
+    setup.clock.advance(seconds(690 - 130));
+    assert_eq!(
+        api.skip_group(&setup.bobs, office, Skip::Forward30).await,
+        playback(TransportState::Playing, 700.0, 700.0)
+    );
+    assert_eq!(setup.progress(&setup.alice, &episode).await, Some(700.0));
+
+    // Longer than the stored 900 s: the Group's length bounds it, not the stored one.
+    let other = setup.episode(1);
+    setup.start(&other, &setup.kitchen).await;
+    let stream = setup.household.uri(&setup.kitchen).unwrap();
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack {
+            uri: stream,
+            ..FakeTrack::new("Episode 2", seconds(1000))
+        },
+    );
+    setup.clock.advance(seconds(885));
+    assert_eq!(
+        api.skip_group(&setup.bobs, setup.kitchen.uuid(), Skip::Forward30)
+            .await,
+        playback(TransportState::Playing, 915.0, 1000.0)
+    );
+    assert_eq!(setup.position(&setup.kitchen), seconds(915));
+    assert_eq!(setup.progress(&setup.alice, &other).await, Some(915.0));
+}
+
+#[tokio::test]
 async fn a_groups_own_length_bounds_a_skip_of_an_item_of_unknown_length() {
     let (_forwarder, _proxy, setup) = setup_without_lengths().await;
     let api = setup.bridge.api();

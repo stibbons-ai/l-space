@@ -15,7 +15,8 @@ use sonos_fake::{Household, PlayerId, Seek};
 
 use test_support::audiobookshelf::{AbsUser, Audiobookshelf};
 use test_support::bridge::{
-    GroupControl, LIBRARY_SERVER_UNREACHABLE, TestBridge, clock_toml, home_with_sonos_toml,
+    GROUP_FAILED, GroupControl, LIBRARY_SERVER_UNREACHABLE, TestBridge, clock_toml,
+    home_with_sonos_toml,
 };
 use test_support::{WITHIN, eventually};
 
@@ -210,9 +211,18 @@ async fn a_book_starts_in_the_file_and_at_the_offset_of_its_progress() {
     // Each file is served only under its own number and name.
     let api = setup.bridge.api();
     let path = |url: &str| url[url.find("/stream/").unwrap()..].to_owned();
-    for url in &queue {
-        let response = api.fetch(reqwest::Method::HEAD, &path(url), None).await;
+    // Each numbered path serves its own file's bytes, as Audiobookshelf has them.
+    let book = setup.book();
+    let item = api.item(&setup.alices, &book.library_item, None).await;
+    assert_eq!(item.audio_files.len(), queue.len());
+    for (url, file) in queue.iter().zip(&item.audio_files) {
+        let response = api.fetch(reqwest::Method::GET, &path(url), None).await;
         assert_eq!(response.status(), StatusCode::OK, "{url}");
+        let served = response.bytes().await.unwrap();
+        let stored = (setup.abs)
+            .file(&setup.alice, &book.library_item, &file.id)
+            .await;
+        assert!(served == stored, "{url} serves another file's bytes");
     }
     let swapped = path(&queue[0]).replace("/1-01", "/2-01");
     let response = api.fetch(reqwest::Method::HEAD, &swapped, None).await;
@@ -791,8 +801,8 @@ async fn fractional_files_resume_at_and_skip_by_chapter_across_their_boundaries(
     );
     assert_eq!(abs.item_progress(&user, &book).await, Some((40.05, false)));
     assert_eq!(household.transport_state(&kitchen), "PAUSED_PLAYBACK");
-    // Forward30's whole-second target is 70; in file 2 it rounds up to 30 seconds,
-    // so both the answer and Progress must carry 40.05 + 30, not the raw target.
+    // Forward30 goes to exactly 40.05 + 30, 30 seconds into file 2: the answer and Progress
+    // carry that, not whole seconds of the whole Item.
     let skipped = api
         .skip_group(&session, kitchen.uuid(), Skip::Forward30)
         .await;
@@ -800,6 +810,14 @@ async fn fractional_files_resume_at_and_skip_by_chapter_across_their_boundaries(
     assert_eq!(household.track_number(&kitchen), Some(2));
     assert_eq!(household.position(&kitchen), seconds(30));
     assert_eq!(abs.item_progress(&user, &book).await, Some((70.05, false)));
+    // Back from 15 seconds into file 2 lands exactly on its start, not in file 1 at the
+    // whole seconds before it.
+    api.skip_group(&session, kitchen.uuid(), Skip::Back15).await;
+    let skipped = api.skip_group(&session, kitchen.uuid(), Skip::Back15).await;
+    assert_eq!(skipped.position, Some(40.05));
+    assert_eq!(household.track_number(&kitchen), Some(2));
+    assert_eq!(household.position(&kitchen), Duration::ZERO);
+    assert_eq!(abs.item_progress(&user, &book).await, Some((40.05, false)));
 
     // A resume exactly where the second file starts: that file, from its start, not the
     // first file's whole seconds.
@@ -1654,4 +1672,163 @@ async fn a_start_whose_quarantine_cannot_be_persisted_leaves_the_group_alone() {
     assert_eq!(setup.household.transport_state(&setup.kitchen), "STOPPED");
     assert_eq!(api.handoffs(&setup.bobs).await, []);
     assert_eq!(setup.progress().await, Some((3000.0, false)));
+}
+
+/// What Kitchen was sent since its first `from` actions, other than reads.
+fn sent_since(setup: &Setup, from: usize) -> Vec<String> {
+    setup.household.actions_of(&setup.kitchen)[from..]
+        .iter()
+        .filter(|action| action.starts_with("AVTransport#"))
+        .filter(|action| ![READ, READ_POSITION].contains(&action.as_str()))
+        .cloned()
+        .collect()
+}
+
+/// A trigger that deletes a Handoff's row when its quarantine is set to `seeking` and
+/// ignores the update: the row is gone when the start marks or clears it.
+fn vanish_on_seeking(setup: &Setup, seeking: u8) {
+    let db = rusqlite::Connection::open(setup.bridge.database_path()).unwrap();
+    db.execute_batch(&format!(
+        "CREATE TRIGGER vanish BEFORE UPDATE OF seeking ON handoffs
+         WHEN NEW.seeking = {seeking}
+         BEGIN
+             DELETE FROM handoffs WHERE stream_id = OLD.stream_id;
+             SELECT RAISE(IGNORE);
+         END;"
+    ))
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_start_whose_handoff_disappears_before_its_quarantine_leaves_the_group_alone() {
+    let setup = setup().await;
+    let book = setup.book();
+    setup
+        .abs
+        .set_item_progress(&setup.alice, &book, 3000.0, false)
+        .await;
+    vanish_on_seeking(&setup, 1);
+    let api = setup.bridge.api();
+    assert_eq!(
+        api.start_handoff_error(&setup.alices, &book, setup.kitchen.uuid())
+            .await,
+        (StatusCode::INTERNAL_SERVER_ERROR, ApiError::Internal),
+    );
+    assert_eq!(sent_since(&setup, 0), Vec::<String>::new());
+    assert_eq!(setup.household.queue(&setup.kitchen), Vec::<String>::new());
+    assert_eq!(setup.household.transport_state(&setup.kitchen), "STOPPED");
+    assert_eq!(api.handoffs(&setup.bobs).await, []);
+    assert_eq!(setup.progress().await, Some((3000.0, false)));
+}
+
+#[tokio::test]
+async fn a_start_whose_handoff_disappears_before_its_quarantine_clears_fails_paused() {
+    let setup = setup().await;
+    let book = setup.book();
+    setup
+        .abs
+        .set_item_progress(&setup.alice, &book, 3000.0, false)
+        .await;
+    vanish_on_seeking(&setup, 0);
+    let api = setup.bridge.api();
+    assert_eq!(
+        api.start_handoff_error(&setup.alices, &book, setup.kitchen.uuid())
+            .await,
+        GROUP_FAILED,
+    );
+    // It played and went to the saved place, then was paused, without a Handoff.
+    let paused = async || setup.household.transport_state(&setup.kitchen) == "PAUSED_PLAYBACK";
+    eventually("the vanished start was not paused", WITHIN, paused).await;
+    assert_eq!(setup.track(), (Some(2), seconds(600)));
+    assert_eq!(api.handoffs(&setup.bobs).await, []);
+    setup.advance(31).await;
+    assert_eq!(setup.progress().await, Some((3000.0, false)));
+}
+
+#[tokio::test]
+async fn a_start_whose_freeze_or_resume_is_refused_fails_paused_without_a_handoff() {
+    // Pause #1 refused: at the start of the saved file, not sought into. Play #2 refused:
+    // at the saved place, never played on there.
+    for (action, after, at) in [
+        ("Pause", 0, (Some(2), Duration::ZERO)),
+        ("Play", 1, (Some(2), seconds(600))),
+    ] {
+        let setup = setup().await;
+        let book = setup.book();
+        setup
+            .abs
+            .set_item_progress(&setup.alice, &book, 3000.0, false)
+            .await;
+        setup.household.set_fault(
+            &setup.kitchen,
+            sonos_fake::Fault::RefuseOnce { action, after },
+        );
+        let api = setup.bridge.api();
+        assert_eq!(
+            api.start_handoff_error(&setup.alices, &book, setup.kitchen.uuid())
+                .await,
+            GROUP_FAILED,
+            "{action}"
+        );
+        let paused = async || setup.household.transport_state(&setup.kitchen) == "PAUSED_PLAYBACK";
+        eventually("the failed start was not paused", WITHIN, paused).await;
+        assert_eq!(setup.track(), at, "{action}");
+        assert_eq!(api.handoffs(&setup.bobs).await, [], "{action}");
+        setup.advance(31).await;
+        assert_eq!(setup.progress().await, Some((3000.0, false)), "{action}");
+    }
+}
+
+#[tokio::test]
+async fn starts_of_too_many_files_leave_the_group_its_handoff_and_progress_alone() {
+    let setup = setup().await;
+    let api = setup.bridge.api();
+    let (book, kitchen) = (setup.book(), setup.kitchen.uuid());
+    // Bob's Handoff of the book (the proxy pads only books' files) plays on Kitchen.
+    api.start_handoff_from_start(&setup.bobs, &book, kitchen)
+        .await;
+    setup.household.fetched(&setup.kitchen).await;
+    let handoffs = api.handoffs(&setup.bobs).await;
+    let queue = setup.household.queue(&setup.kitchen);
+    // Alice's start of the book in `files` files of 25 s, with her Progress at `progress`:
+    // refused as `expected`, sending nothing, writing nothing and replacing nothing.
+    let refused = async |files: usize, progress: f64, expected: (StatusCode, ApiError)| {
+        let case = format!("{files} files at {progress} s");
+        setup.proxy.set_file_lengths(&vec![25.0; files]);
+        let abs = &setup.abs;
+        abs.set_item_progress(&setup.alice, &book, progress, false)
+            .await;
+        let actions = setup.household.actions_of(&setup.kitchen).len();
+        let writes = setup.proxy.progress_writes();
+        assert_eq!(
+            api.start_handoff_error(&setup.alices, &book, kitchen).await,
+            expected,
+            "{case}"
+        );
+        assert_eq!(sent_since(&setup, actions), Vec::<String>::new(), "{case}");
+        assert_eq!(setup.household.queue(&setup.kitchen), queue, "{case}");
+        assert_eq!(api.handoffs(&setup.bobs).await, handoffs, "{case}");
+        assert_eq!(setup.proxy.progress_writes(), writes, "{case}");
+        assert_eq!(setup.progress().await, Some((progress, false)), "{case}");
+    };
+
+    // Turn free: 161 files never fit even playing; 97 fit playing from a file's start, but
+    // not with the seek 30.5 s (5.5 s into file 2) needs.
+    refused(161, 30.5, NOT_PLAYABLE).await;
+    refused(97, 30.5, NOT_PLAYABLE).await;
+
+    // Turn held by Bob's pause, its Progress write held: the start would read Progress
+    // again. 97 files from a file's start (50 s) then fit only without that read: retry
+    // later. With a seek, or 161 files, never.
+    let held = setup.proxy.hold_next_progress_write();
+    let writes = setup.proxy.progress_writes();
+    let (paused, ()) = tokio::join!(api.pause_group(&setup.bobs, kitchen), async {
+        let arrived = async || setup.proxy.progress_writes() > writes;
+        eventually("the pause's write never came", WITHIN, arrived).await;
+        refused(97, 50.0, GROUP_FAILED).await;
+        refused(97, 30.5, NOT_PLAYABLE).await;
+        refused(161, 50.0, NOT_PLAYABLE).await;
+        held.release().await;
+    });
+    assert_eq!(paused.state, TransportState::Paused);
 }

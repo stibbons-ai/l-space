@@ -80,6 +80,8 @@ pub(super) struct ItemPlayback {
     pub state: sonos::TransportState,
     pub position: Option<Duration>,
     pub duration: Option<Duration>,
+    /// A single-file Handoff's length as the Group tells it; none for several files.
+    pub file_length: Option<Duration>,
 }
 
 /// File selection and in-file time sent to Sonos for a whole-Item seek.
@@ -87,7 +89,8 @@ pub(super) struct ItemPlayback {
 pub(super) struct FileSeek {
     /// Queue file, 0-based; none for a single-file Handoff.
     pub track: Option<usize>,
-    /// In-file time rounded up to whole seconds, except at the last file's length cap.
+    /// In-file time in whole seconds: rounded up for a chapter ([`ItemFiles::seek`]), except
+    /// at the last file's length cap; down for a time skip ([`ItemFiles::time_seek`]).
     pub within: Duration,
 }
 
@@ -151,6 +154,7 @@ impl ItemFiles {
                 .as_ref()
                 .map(domain::Files::length)
                 .or(playback.duration),
+            file_length: (self.count == 1).then_some(playback.duration).flatten(),
         })
     }
 
@@ -160,6 +164,23 @@ impl ItemFiles {
         let to = self.locate(target);
         FileSeek {
             track: (self.count > 1).then_some(to.file),
+            within: to.within,
+        }
+    }
+
+    /// Where a time skip to exact `target` in the whole Item goes: the file holding it, at
+    /// whole seconds within it, never past it. A single file is not capped at its stored
+    /// length: the skip's own bound (the Group's length first) already applies.
+    pub(super) fn time_seek(&self, target: Duration) -> FileSeek {
+        if self.count == 1 {
+            return FileSeek {
+                track: None,
+                within: Duration::from_secs(target.as_secs()),
+            };
+        }
+        let to = self.start_at(target);
+        FileSeek {
+            track: Some(to.file),
             within: to.within,
         }
     }
@@ -415,6 +436,34 @@ mod tests {
         // Within a file: never past the saved place.
         assert_eq!(files.start_at(Duration::from_millis(52_999)), at(1, s(12)));
         assert_eq!(files.whole(at(1, s(12))), Duration::from_millis(52_050));
+    }
+
+    #[test]
+    fn a_time_skip_selects_the_file_of_its_exact_target_and_floors_within_it() {
+        let token = StreamToken::new("ab12".into());
+        let boundary = Duration::from_millis(40_050);
+        let files = ItemFiles::of(
+            token.hash(),
+            &[file("a", Some(boundary)), file("b", Some(s(30)))],
+        );
+        let to = |track, within| FileSeek {
+            track: Some(track),
+            within,
+        };
+        assert_eq!(files.time_seek(boundary), to(1, s(0)));
+        assert_eq!(files.sought_position(to(1, s(0))), boundary);
+        assert_eq!(files.time_seek(Duration::from_millis(40_049)), to(0, s(40)));
+        // A single file goes past its stored length: the Group's own may be longer.
+        let single = ItemFiles::of(token.hash(), &[file("a", Some(s(900)))]);
+        let past = Duration::from_millis(915_500);
+        assert_eq!(
+            single.time_seek(past),
+            FileSeek {
+                track: None,
+                within: s(915)
+            }
+        );
+        assert_eq!(single.sought_position(single.time_seek(past)), s(915));
     }
 
     #[test]

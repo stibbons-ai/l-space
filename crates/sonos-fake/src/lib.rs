@@ -280,6 +280,10 @@ pub enum Fault {
     RefusePlayMode,
     /// It answers `GetGroupVolume` with a SOAP fault, and everything else correctly.
     FailGroupVolume,
+    /// It answers the next `after` calls of `action` correctly, then refuses the one after
+    /// with a SOAP fault (UPnP error 701), changing nothing, and from then on answers
+    /// correctly again ([`Fault::None`]).
+    RefuseOnce { action: &'static str, after: usize },
 }
 
 /// A fake Sonos household; dropping it stops every player.
@@ -1298,10 +1302,23 @@ async fn control(State(served): State<Served>, headers: HeaderMap, request: Stri
             };
             state.sought.push((served.uuid.clone(), seek));
         }
-        (
-            state.find(&served.uuid).map(|player| player.fault),
-            received,
-        )
+        let fault = state
+            .find_mut(&served.uuid)
+            .map(|player| match &mut player.fault {
+                Fault::RefuseOnce {
+                    action: once,
+                    after,
+                } if *once == action => {
+                    if *after > 0 {
+                        *after -= 1;
+                        Fault::None
+                    } else {
+                        std::mem::replace(&mut player.fault, Fault::None)
+                    }
+                }
+                fault => *fault,
+            });
+        (fault, received)
     };
     // Whether a fault held the call up: it then answers and acts as of when it is let go.
     let delayed = match fault {
@@ -1344,6 +1361,7 @@ async fn control(State(served): State<Served>, headers: HeaderMap, request: Stri
         }
         Some(Fault::HangSeek) if seek_by_time => std::future::pending().await,
         Some(Fault::FailGroupVolume) if action == "GetGroupVolume" => return invalid_action(),
+        Some(Fault::RefuseOnce { action: once, .. }) if once == action => return upnp_fault(701),
         Some(Fault::SlowTransport(delay)) if urn == AV_TRANSPORT => {
             tokio::time::sleep(delay).await;
             true
@@ -1368,7 +1386,8 @@ async fn control(State(served): State<Served>, headers: HeaderMap, request: Stri
             | Fault::HangSeek
             | Fault::RefuseSeekSlowPause(_)
             | Fault::FailGroupVolume
-            | Fault::SlowTransport(_),
+            | Fault::SlowTransport(_)
+            | Fault::RefuseOnce { .. },
         ) => false,
         // Removed from the household: as good as unplugged.
         None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),

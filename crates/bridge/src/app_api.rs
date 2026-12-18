@@ -809,10 +809,19 @@ impl<S: Store> AppApi<S> {
                 .map_err(storage_error("start a Handoff"))?;
             // The replaced Handoff, if any, is gone: so is its supervision.
             supervisors.stop(&handoff.group);
-            if let Err(error) = store.set_handoff_seeking(&stream, true).await {
-                log_storage_error("quarantine a starting Handoff", &error);
-                end_unstarted(store.as_ref(), &stream, &handoff.group).await;
-                return Err(ApiError::Internal);
+            match store.set_handoff_seeking(&stream, true).await {
+                Ok(true) => {}
+                failed => {
+                    match failed {
+                        Err(error) => log_storage_error("quarantine a starting Handoff", &error),
+                        Ok(_) => tracing::warn!(
+                            group = handoff.group,
+                            "a starting Handoff disappeared before its quarantine"
+                        ),
+                    }
+                    end_unstarted(store.as_ref(), &stream, &handoff.group).await;
+                    return Err(ApiError::Internal);
+                }
             }
             // The stream answers from here on: the Group may fetch it as soon as it is told.
             if let Err(error) = sonos.play(&handoff.group, &targets, to.file).await {
@@ -843,14 +852,20 @@ impl<S: Store> AppApi<S> {
                             .ok_or(sonos::Error::GroupFailed)??;
                     }
                 }
-                store
-                    .set_handoff_seeking(&stream, false)
-                    .await
-                    .map_err(|error| {
+                match store.set_handoff_seeking(&stream, false).await {
+                    Ok(true) => Ok(()),
+                    Ok(false) => {
+                        tracing::warn!(
+                            group = handoff.group,
+                            "a started Handoff disappeared before its quarantine was cleared"
+                        );
+                        Err(sonos::Error::GroupFailed)
+                    }
+                    Err(error) => {
                         log_storage_error("restore a started Handoff", &error);
-                        sonos::Error::GroupFailed
-                    })?;
-                Ok::<(), sonos::Error>(())
+                        Err(sonos::Error::GroupFailed)
+                    }
+                }
             }
             .await;
             if let Err(error) = sought {
@@ -1710,8 +1725,10 @@ impl<S: Store> Controls<S> {
 
     /// Has Group `group` skip as `skip` says, kept within the Item; the Group plays one of
     /// `found`'s `files`, and `playback` is what it told just before, in the whole Item. See
-    /// [`Controls::control`]. A forward skip uses stored file lengths, else the Group's
-    /// length, else looks it up on the Library Server; a chapter skip always looks chapters
+    /// [`Controls::control`]. A time skip of a single file is bounded by the Group's valid
+    /// length, else the stored one; of several files, by their stored lengths. Without
+    /// either, a forward skip looks the length up on the Library Server; a chapter skip
+    /// keeps stored lengths before the Group's, and always looks chapters
     /// up there (and length, if not known). When the Library Server doesn't answer with
     /// them (unreachable, too slow, or the Item is gone there), the skip is refused with
     /// [`ApiError::LibraryServerUnreachable`]; when it answers a forward skip without a length
@@ -1748,9 +1765,16 @@ impl<S: Store> Controls<S> {
         if playback.position.is_none() {
             return Err(no_position());
         }
-        let mut duration = told_length(&playback);
         let forward = skip == Skip::Forward30;
         let by_chapter = matches!(skip, Skip::PreviousChapter | Skip::NextChapter);
+        // A single file's time skip goes by the Group's own valid length first: a stored one
+        // may be stale, and a seek past what the Group plays fails.
+        let live = (!by_chapter)
+            .then_some(playback.file_length)
+            .flatten()
+            .filter(|length| !length.is_zero());
+        let mut length = live.or(playback.duration.filter(|length| !length.is_zero()));
+        let mut duration = length.map(|length| length.as_secs_f64());
         let mut acting = None;
         let mut chapters = Vec::new();
         if by_chapter || (duration.is_none() && forward) {
@@ -1777,7 +1801,10 @@ impl<S: Store> Controls<S> {
                 );
                 return Err(ApiError::LibraryServerUnreachable);
             }
-            duration = duration.or(known_length(told));
+            if duration.is_none() {
+                duration = known_length(told);
+                length = duration.and_then(|told| Duration::try_from_secs_f64(told).ok());
+            }
             if forward && duration.is_none() {
                 tracing::info!(
                     group,
@@ -1793,9 +1820,11 @@ impl<S: Store> Controls<S> {
             playback = ensure_plays(group, read, files)?;
         }
         let position = playback.position.ok_or_else(no_position)?;
+        // Exact, never before the start nor past the end; whole seconds only within the file.
+        let bounded = |target: Duration| length.map_or(target, |length| target.min(length));
         let target = match skip {
-            Skip::Back15 => skipped(position, -15, duration),
-            Skip::Forward30 => skipped(position, 30, duration),
+            Skip::Back15 => bounded(position.saturating_sub(Duration::from_secs(15))),
+            Skip::Forward30 => bounded(position.saturating_add(Duration::from_secs(30))),
             Skip::PreviousChapter => chapters_of(chapters, duration).previous(position),
             Skip::NextChapter => match chapters_of(chapters, duration).next(position) {
                 Some(target) => target,
@@ -1812,7 +1841,11 @@ impl<S: Store> Controls<S> {
                 }
             },
         };
-        let to = files.seek(target);
+        let to = if by_chapter {
+            files.seek(target)
+        } else {
+            files.time_seek(target)
+        };
         let control = Control::Skip(skip);
         if to.track.is_some()
             && matches!(
@@ -2908,17 +2941,6 @@ enum Control {
     Pause,
     Resume,
     Skip(Skip),
-}
-
-/// Where moving `seconds` (negative back) from `position` lands, in whole seconds: never
-/// before the start, nor past the end of an Item `duration` seconds long (if known).
-fn skipped(position: Duration, seconds: i32, duration: Option<f64>) -> Duration {
-    let mut target = (position.as_secs_f64() + f64::from(seconds)).max(0.0);
-    if let Some(duration) = duration {
-        target = target.min(duration);
-    }
-    // `as` rounds down; the target is finite and not negative.
-    Duration::from_secs(target as u64)
 }
 
 /// An Item's chapters, starting at `starts`, in an Item `duration` seconds long (if known).

@@ -413,7 +413,8 @@ pub struct Playback {
     pub position: Option<f64>,
     /// The Item's length: from its audio files' lengths as the Library Server told them at the
     /// start, else as the Group tells it, else (pausing or skipping) as the Library Server
-    /// tells it; none if unknown.
+    /// tells it; after a time skip of a single-file Item, the Group's own length first; none
+    /// if unknown.
     pub duration: Option<f64>,
 }
 
