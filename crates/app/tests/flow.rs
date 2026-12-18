@@ -5780,7 +5780,16 @@ fn an_end_on_its_first_attempt_lands_before_a_mark() {
         )
         .await;
 
-        tokio::join!(app.mark_finished(true), release_after_quiet(&stall));
+        let held = requests(&library_log, "PATCH /api/me/progress/");
+        tokio::join!(app.mark_finished(true), async {
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(
+                requests(&library_log, "PATCH /api/me/progress/"),
+                held,
+                "the mark waited for the end"
+            );
+            stall.store(false, Ordering::SeqCst);
+        });
 
         assert_eq!(app.screen().notice(), None);
         assert_eq!(abs.item_progress(&user, &episode).await, Some((40.0, true)));
