@@ -794,8 +794,10 @@ impl App {
     /// On the Item screen, plays its Item on this phone from the person's Progress, and opens
     /// Now playing, to come back from to the Item; or shows why it could not start. Whatever
     /// played on the phone ends first, its position written as Progress (as does an end still
-    /// on its way, or one waiting for the Bridge, sent once more); if that write failed, the
-    /// new Now playing says so
+    /// on its way, or one waiting for the Bridge, sent once more). An end that still can't
+    /// reach the Bridge keeps waiting for it, and nothing starts: the start would replace its
+    /// Local session, so the end could never land; the Item screen says why. If the write
+    /// failed otherwise, the new Now playing says so
     /// ([`Notice::LocalEndNotSaved`]). A player failure not yet shown is only logged, as is
     /// the end after it should that have failed too, unless it ended the session: the Item it
     /// was about no longer plays.
@@ -807,6 +809,10 @@ impl App {
         };
         let (local, bridge_url, id) = (local.clone(), bridge_url.clone(), item.id.clone());
         let ended = match (local.stop().await, local.take_halted()) {
+            (Err(error @ ApiError::BridgeUnreachable), _) => {
+                self.set_notice(Notice::Api(error));
+                return;
+            }
             (Err(error), _) | (Ok(()), Some(Halted::Api(error))) => {
                 match self.session_call_failed(error).await {
                     Some(error) => Some(Notice::LocalEndNotSaved(error)),

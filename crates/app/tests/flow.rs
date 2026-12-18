@@ -5734,15 +5734,7 @@ fn a_mark_or_group_start_waits_for_an_end_that_cant_reach_the_bridge() {
     let (household, _) = Household::with_manual_clock();
     let kitchen = household.add_player("Kitchen");
     let (bridge, abs) = bridge_with_household(&household);
-    let down = Arc::new(AtomicBool::new(false));
-    let ends_down = Arc::new(AtomicBool::new(false));
-    let (all, ends_only) = (Arc::clone(&down), Arc::clone(&ends_down));
-    let bridge_address = bridge.url().strip_prefix("http://").unwrap();
-    let (front, log) = proxy_answering(bridge_address, move |_, request| {
-        let end = request.starts_with(b"POST /api/local/end ");
-        (all.load(Ordering::SeqCst) || end && ends_only.load(Ordering::SeqCst))
-            .then_some(b"".as_slice())
-    });
+    let (front, log, down, ends_down) = bridge_dropping_ends(&bridge);
     let clock = ManualClock::new();
     run(async || {
         let user = abs.new_user().await;
@@ -5786,6 +5778,136 @@ fn a_mark_or_group_start_waits_for_an_end_that_cant_reach_the_bridge() {
         app.play_on(kitchen.uuid()).await;
         assert_eq!(household.position(&kitchen), Duration::from_secs(30));
         assert_eq!(ends_sent(&log).await, ends + 3);
+    });
+}
+
+/// Between the App and `bridge`: drops every call while the first flag is set, and only Local
+/// ends while the second is.
+fn bridge_dropping_ends(
+    bridge: &TestBridge,
+) -> (String, ProxyLog, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let down = Arc::new(AtomicBool::new(false));
+    let ends_down = Arc::new(AtomicBool::new(false));
+    let (all, ends_only) = (Arc::clone(&down), Arc::clone(&ends_down));
+    let bridge_address = bridge.url().strip_prefix("http://").unwrap();
+    let (front, log) = proxy_answering(bridge_address, move |_, request| {
+        let end = request.starts_with(b"POST /api/local/end ");
+        (all.load(Ordering::SeqCst) || end && ends_only.load(Ordering::SeqCst))
+            .then_some(b"".as_slice())
+    });
+    (front, log, down, ends_down)
+}
+
+/// Asserts the Item screen shows the Bridge out of reach, and nothing plays on the phone.
+fn refused_for_the_bridge(app: &App, player: &FakePlayer) {
+    assert!(
+        matches!(
+            app.screen(),
+            Screen::Item {
+                notice: Some(Notice::Api(ApiError::BridgeUnreachable)),
+                ..
+            }
+        ),
+        "{:?}",
+        app.screen()
+    );
+    assert_eq!(player.media(), None);
+    assert_eq!(app.local_status(), None);
+}
+
+/// "Play on this phone" while the end of its Item's Local playback reaches every call but the
+/// end: nothing starts, as the start would replace the Local session the end is for; the end
+/// keeps waiting, lands on the timer, and the next play goes on from where it stopped.
+#[test]
+fn play_on_this_phone_waits_for_an_end_that_cant_reach_the_bridge() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let (front, log, down, ends_down) = bridge_dropping_ends(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone {
+            mut app, player, ..
+        } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+        stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+        let ends = ends_sent(&log).await;
+        let starts = requests(&log, "POST /api/local/start ");
+        ends_down.store(true, Ordering::SeqCst);
+        down.store(false, Ordering::SeqCst);
+
+        app.play_on_phone().await;
+        refused_for_the_bridge(&app, &player);
+        assert_eq!(ends_sent(&log).await, ends + 1);
+        assert_eq!(requests(&log, "POST /api/local/start "), starts);
+        assert_eq!(
+            abs.item_progress(&user, &episode).await,
+            Some((60.0, false))
+        );
+
+        ends_down.store(false, Ordering::SeqCst);
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &episode, (30.0, false)).await;
+        assert_eq!(ends_sent(&log).await, ends + 2);
+        app.play_on_phone().await;
+        assert!(
+            matches!(app.screen(), Screen::NowPlaying { notice: None }),
+            "{:?}",
+            app.screen()
+        );
+        assert_eq!(player.media().map(|media| media.start_at), Some(30.0));
+        assert_eq!(ends_sent(&log).await, ends + 2);
+    });
+}
+
+/// "Play on this phone" on another Item while one plays, and only its end can't reach the
+/// Bridge: the one playing stops, but the other doesn't start, as it would replace the Local
+/// session the end is for; the end lands on the timer, then the other Item plays.
+#[test]
+fn play_on_this_phone_of_another_item_waits_for_the_end_of_the_one_playing() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let (front, log, down, ends_down) = bridge_dropping_ends(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let (first, other) = (abs.seeded().episode(1), abs.seeded().episode(2));
+        let Phone {
+            mut app, player, ..
+        } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+        app.play_on_phone().await;
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &first, (30.0, false)).await;
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &first, (60.0, false)).await;
+        // Back to 30, playing, while nothing reaches the Bridge.
+        down.store(true, Ordering::SeqCst);
+        app.skip_local(Skip::Back15).await;
+        app.skip_local(Skip::Back15).await;
+        let ends = ends_sent(&log).await;
+        let starts = requests(&log, "POST /api/local/start ");
+        ends_down.store(true, Ordering::SeqCst);
+        down.store(false, Ordering::SeqCst);
+
+        open_episode(&mut app, &abs, 2).await;
+        app.play_on_phone().await;
+        refused_for_the_bridge(&app, &player);
+        assert_eq!(ends_sent(&log).await, ends + 1);
+        assert_eq!(requests(&log, "POST /api/local/start "), starts);
+        assert_eq!(abs.item_progress(&user, &first).await, Some((60.0, false)));
+        assert_eq!(abs.item_progress(&user, &other).await, None);
+
+        ends_down.store(false, Ordering::SeqCst);
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &first, (30.0, false)).await;
+        assert_eq!(ends_sent(&log).await, ends + 2);
+        app.play_on_phone().await;
+        assert!(
+            matches!(app.screen(), Screen::NowPlaying { notice: None }),
+            "{:?}",
+            app.screen()
+        );
+        assert_eq!(app.local_status().map(|status| status.item), Some(other));
+        assert_eq!(player.media().map(|media| media.start_at), Some(0.0));
+        assert_eq!(ends_sent(&log).await, ends + 2);
     });
 }
 
