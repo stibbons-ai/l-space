@@ -2665,6 +2665,41 @@ async fn takeover_after_a_skip_on_the_stopped_group_keeps_a_pending_finished() {
     );
 }
 
+/// Alice's Finished write is still due with Kitchen stopped at the end; Radio then plays on
+/// Kitchen and Bob's refused Pause reads it: a foreign source playing is not the Handoff
+/// played again, so Takeover still writes Finished.
+#[tokio::test]
+async fn takeover_after_a_control_read_a_foreign_source_keeps_a_pending_finished() {
+    let (proxy, setup) = setup_with_proxy().await;
+    eventually("leases never established", WITHIN, async || {
+        setup.household.subscriptions().len() == 4
+    })
+    .await;
+    setup.household.drop_notifications(true);
+    setup.ended_with_finished_failing(&proxy, usize::MAX).await;
+    let old = setup.household.uri(&setup.kitchen).unwrap();
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack::new("Radio", Duration::from_secs(3600)),
+    );
+    let writes = proxy.progress_writes();
+    let refused = setup
+        .bridge
+        .api()
+        .control_error(&setup.bobs, setup.kitchen.uuid(), GroupControl::Pause)
+        .await;
+    assert_eq!(refused, NO_HANDOFF);
+    assert_eq!(proxy.progress_writes(), writes, "the pause wrote Progress");
+    proxy.fail_progress_writes(0);
+    setup.advance(30).await;
+    setup.wait_until_no_handoff().await;
+    assert_gone(&old).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &setup.episode(0)).await,
+        Some((EPISODE_DURATIONS[0], true))
+    );
+}
+
 /// With notifications dropped: Alice's Handoff played to its end, its Finished write failed
 /// and still due, then Kitchen resumed on the old stream outside the App and played to 5
 /// seconds, unseen by supervision; the Library Server takes writes again. Returns the stream.
