@@ -575,7 +575,8 @@ async fn a_group_without_a_handoff_or_playing_something_else_is_not_controlled()
     }
     assert_eq!(setup.playback_controls(&setup.kitchen), before);
     assert_eq!(setup.household.transport_state(&setup.kitchen), "PLAYING");
-    // Event reconciliation, not any of these refused controls, ends the taken-over Handoff.
+    // Reconciliation (on the event, or on a refused control's read of the foreign source)
+    // ends the taken-over Handoff.
     eventually(
         "the taken-over Handoff stayed active",
         seconds(10),
@@ -584,11 +585,12 @@ async fn a_group_without_a_handoff_or_playing_something_else_is_not_controlled()
     .await;
     setup.wait_for_progress(&setup.alice, &episode, 60.0).await;
 
-    // A Group playing the stream of another Group's Handoff is not playing its own: Kitchen's
-    // Handoff stays active, with no notification to end it, while every control is refused,
-    // nothing is sent to Kitchen and nothing written. Notifications are held from before
+    // A Group playing the stream of another Group's Handoff is not playing its own: every
+    // control is refused and nothing is sent to Kitchen. Notifications are held from before
     // that Handoff starts; once its supervisor's first reconciliation read Kitchen, only its
-    // 30-second cadence would wake it.
+    // 30-second cadence would wake it, but the refused controls' read of the foreign stream
+    // does: Kitchen's Handoff ends with its last reliable position, and Office's, whose
+    // stream that is, stays.
     setup.household.drop_notifications(true);
     let episode = setup.episode(2);
     let read = "AVTransport#GetTransportInfo";
@@ -620,11 +622,6 @@ async fn a_group_without_a_handoff_or_playing_something_else_is_not_controlled()
         );
     }
     assert_eq!(setup.playback_controls(&setup.kitchen), before);
-    assert_eq!(api.handoffs(&setup.bobs).await.len(), 2);
-    assert_eq!(setup.progress(&setup.alice, &episode).await, Some(25.0));
-    // Released, the notification ends Kitchen's Handoff with its last reliable position.
-    setup.household.drop_notifications(false);
-    setup.household.notify();
     eventually(
         "the taken-over Handoff stayed active",
         seconds(10),
@@ -1481,6 +1478,9 @@ async fn a_forward_skip_acts_only_if_the_group_still_plays_the_handoff_after_the
     };
     assert_eq!(skip_while(&failing).await, GROUP_FAILED);
     setup.household.set_fault(&setup.kitchen, Fault::None);
+    // A failed read is no Takeover evidence: refusing the control ended nothing.
+    assert_eq!(api.handoffs(&setup.bobs).await.len(), 1);
+    assert_eq!(setup.progress(&setup.alice, &episode).await, Some(25.0));
 
     // It is made to play something else.
     let radio = || {
@@ -1489,13 +1489,9 @@ async fn a_forward_skip_acts_only_if_the_group_still_plays_the_handoff_after_the
     };
     assert_eq!(skip_while(&radio).await, NO_HANDOFF);
 
-    // Neither was skipped, nothing written, and the Handoff is still active: refusing the
-    // control ended nothing. Released, the notification ends the taken-over Handoff.
+    // Neither was skipped. The skip's read of something else, with no notification, ends the
+    // taken-over Handoff with its last reliable position (not the failed read before it).
     assert_eq!(setup.playback_controls(&setup.kitchen), before);
-    assert_eq!(api.handoffs(&setup.bobs).await.len(), 1);
-    assert_eq!(setup.progress(&setup.alice, &episode).await, Some(25.0));
-    setup.household.drop_notifications(false);
-    setup.household.notify();
     eventually(
         "the taken-over Handoff stayed active",
         seconds(10),

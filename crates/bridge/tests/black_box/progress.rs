@@ -23,7 +23,7 @@ use test_support::bridge::{
 };
 use test_support::{WITHIN, eventually};
 
-use crate::library_proxy::{HeldRequest, LibraryProxy};
+use crate::library_proxy::{HeldAnswer, HeldRequest, LibraryProxy};
 
 /// The SOAP action a Bridge reads a Group's transport state with, as `sonos-fake` records it.
 const READ: &str = "AVTransport#GetTransportInfo";
@@ -3088,6 +3088,118 @@ async fn takeover_by_regroup_writes_the_cached_position_when_a_replacement_canno
     regroup_then_replacement_on(true).await;
 }
 
+/// Kitchen plays Radio after Alice's Handoff was cached at 30 seconds (the sentinel 11 stored
+/// since); the Takeover the hint asks for waits for Alice's key check while Bob's start wins
+/// Kitchen's turn, finding Kitchen with no source (`unreadable`: its position read held, never
+/// answering). The Radio read is still Takeover: the replacement writes Alice's cached 30
+/// before it plays Bob's stream, and Alice's stream is gone.
+async fn foreign_then_replacement_on(unreadable: bool) {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    let old_stream = alice_playing(&setup, 30).await;
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    let radio = || {
+        let track = FakeTrack::new("Radio", Duration::from_secs(3600));
+        setup.household.play(&setup.kitchen, track);
+    };
+    let (identity, held) = replace_during_the_takeover_check(&proxy, &setup, radio, async || {
+        if unreadable {
+            Some(
+                setup
+                    .household
+                    .hold_next_call(&setup.kitchen, "GetPositionInfo"),
+            )
+        } else {
+            setup.household.select_source(&setup.kitchen, "");
+            None
+        }
+    })
+    .await;
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
+    drop((held, identity));
+    assert_gone(&old_stream).await;
+    let new_stream = setup.household.uri(&setup.kitchen).unwrap();
+    assert_ne!(new_stream, old_stream);
+    assert!(serves(&new_stream).await);
+}
+
+#[tokio::test]
+async fn takeover_by_a_foreign_source_writes_the_cached_position_when_a_replacement_finds_none() {
+    foreign_then_replacement_on(false).await;
+}
+
+#[tokio::test]
+async fn takeover_by_a_foreign_source_writes_the_cached_position_when_a_replacement_cannot_read() {
+    foreign_then_replacement_on(true).await;
+}
+
+/// Alice's Handoff played to its end, its Finished write failed once and still pending; then
+/// Kitchen plays Radio, and while the Takeover checks Alice's key, Kitchen's source is cleared
+/// and Bob's start wins Kitchen's turn. The replacement makes the pending Finished write.
+#[tokio::test]
+async fn takeover_with_a_finished_write_pending_is_finished_by_a_replacement_finding_no_source() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    setup.ended_with_finished_failing(&proxy, 1).await;
+    let old_stream = setup.household.uri(&setup.kitchen).unwrap();
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((590.0, false))
+    );
+    let radio = || {
+        let track = FakeTrack::new("Radio", Duration::from_secs(3600));
+        setup.household.play(&setup.kitchen, track);
+    };
+    let (identity, ()) = replace_during_the_takeover_check(&proxy, &setup, radio, async || {
+        setup.household.select_source(&setup.kitchen, "");
+    })
+    .await;
+    setup
+        .wait_for_progress(&setup.alice, &episode, (EPISODE_DURATIONS[0], true))
+        .await;
+    drop(identity);
+    assert_gone(&old_stream).await;
+}
+
+/// As [`foreign_then_replacement_on`], but Kitchen plays Alice's exact old stream again and
+/// stops there, short of the end, before Bob's start reads it: that read clears the Radio
+/// evidence, so the replacement judges the stopped Group as any other and writes nothing over
+/// the sentinel 11 (Takeover would write the cached 30).
+#[tokio::test]
+async fn a_replacement_reading_the_exact_stream_again_drops_foreign_source_evidence() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    let old_stream = alice_playing(&setup, 30).await;
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    let writes = proxy.progress_writes();
+    let radio = || {
+        let track = FakeTrack::new("Radio", Duration::from_secs(3600));
+        setup.household.play(&setup.kitchen, track);
+    };
+    let (identity, ()) = replace_during_the_takeover_check(&proxy, &setup, radio, async || {
+        let track = FakeTrack {
+            uri: old_stream.clone(),
+            ..FakeTrack::new("Old stream", Duration::from_secs(3600))
+        };
+        setup.household.play(&setup.kitchen, track);
+        setup.household.stop(&setup.kitchen);
+    })
+    .await;
+    drop(identity);
+    assert_gone(&old_stream).await;
+    assert_eq!(proxy.progress_writes(), writes, "the replacement wrote");
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((11.0, false))
+    );
+}
+
 /// Kitchen, still playing the old stream at 605 seconds of a 600-second Item whose length it
 /// doesn't tell, regroups; Bob's start wins while Takeover checks Alice's key. Takeover's
 /// final Progress is 605, never Finished. The Bridge read and cached 605 once Kitchen passed
@@ -3429,6 +3541,184 @@ async fn takeover_never_credits_a_seek_that_landed_on_a_foreign_source() {
     setup.wait_until_no_handoff().await;
     assert_gone(&stream).await;
     // Not the foreign Seek's target.
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
+}
+
+/// Alice's Handoff on Kitchen, cached at 30 seconds, the sentinel 11 stored since; with
+/// notifications dropped, the tick at 60 seconds waits for Alice's key check, held, before its
+/// supervisor reads Kitchen. Returns the stream and the held check.
+async fn tick_checking_the_key(proxy: &LibraryProxy, setup: &Setup) -> (String, HeldAnswer) {
+    let stream = alice_playing(setup, 30).await;
+    let episode = setup.episode(0);
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    setup.household.drop_notifications(true);
+    let mut identity = proxy.hold_next_identity_answer();
+    setup.advance(30).await;
+    identity.answered().await;
+    (stream, identity)
+}
+
+/// After a control read Radio on Kitchen during [`tick_checking_the_key`], Kitchen's source is
+/// cleared before the supervisor could read Radio itself, and the key check is released: the
+/// control's read is the only Takeover evidence, so the Handoff ends with `expected` written
+/// over the sentinel, and its stream is gone.
+async fn ends_on_the_controls_evidence(
+    setup: &Setup,
+    stream: &str,
+    identity: HeldAnswer,
+    expected: (f64, bool),
+) {
+    setup.household.select_source(&setup.kitchen, "");
+    identity.release();
+    setup.wait_until_no_handoff().await;
+    assert_gone(stream).await;
+    setup
+        .wait_for_progress(&setup.alice, &setup.episode(0), expected)
+        .await;
+}
+
+/// Kitchen plays Radio before Bob's pause reads it: refused, nothing sent or written, and the
+/// Radio read ends the Handoff with the cached 30.
+#[tokio::test]
+async fn takeover_seen_by_a_refused_control_before_acting_survives_a_cleared_source() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let (stream, identity) = tick_checking_the_key(&proxy, &setup).await;
+    let (writes, pauses) = (proxy.progress_writes(), setup.asked("AVTransport#Pause"));
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack::new("Radio", Duration::from_secs(3600)),
+    );
+    let api = setup.bridge.api();
+    let refused = api.control_error(&setup.bobs, setup.kitchen.uuid(), GroupControl::Pause);
+    assert_eq!(refused.await, NO_HANDOFF);
+    assert_eq!(setup.asked("AVTransport#Pause"), pauses);
+    assert_eq!(proxy.progress_writes(), writes, "the pause wrote Progress");
+    ends_on_the_controls_evidence(&setup, &stream, identity, (30.0, false)).await;
+}
+
+/// Kitchen plays Radio while Bob's forward skip waits for the Item's length: its read after
+/// the length refuses it before any Seek, nothing written, and that read ends the Handoff with
+/// the cached 30.
+#[tokio::test]
+async fn takeover_seen_by_a_skip_after_the_length_survives_a_cleared_source() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let (stream, identity) = tick_checking_the_key(&proxy, &setup).await;
+    let (writes, seeks) = (proxy.progress_writes(), setup.asked("AVTransport#Seek"));
+    let mut length = proxy.hold_next_item_answer();
+    let api = setup.bridge.api();
+    let skip = api.control_error(
+        &setup.bobs,
+        setup.kitchen.uuid(),
+        GroupControl::Skip(Skip::Forward30),
+    );
+    let switch = async {
+        length.answered().await;
+        setup.household.play(
+            &setup.kitchen,
+            FakeTrack::new("Radio", Duration::from_secs(3600)),
+        );
+        length.release();
+    };
+    let (refused, ()) = tokio::join!(skip, switch);
+    assert_eq!(refused, NO_HANDOFF);
+    assert_eq!(setup.asked("AVTransport#Seek"), seeks);
+    assert_eq!(proxy.progress_writes(), writes, "the skip wrote Progress");
+    ends_on_the_controls_evidence(&setup, &stream, identity, (30.0, false)).await;
+}
+
+/// Kitchen plays Radio while Bob's Seek is on its way: the Seek lands on Radio, its read after
+/// refuses the skip, nothing written, and that read ends the Handoff with the cached 30, not
+/// the Seek's target.
+#[tokio::test]
+async fn takeover_seen_by_a_refused_seek_survives_a_cleared_source() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let (stream, identity) = tick_checking_the_key(&proxy, &setup).await;
+    let writes = proxy.progress_writes();
+    let mut held = setup.household.hold_next_call(&setup.kitchen, "Seek");
+    let api = setup.bridge.api();
+    let skip = api.control_error(
+        &setup.bobs,
+        setup.kitchen.uuid(),
+        GroupControl::Skip(Skip::Forward30),
+    );
+    let switch = async {
+        held.arrived().await;
+        setup.household.play(
+            &setup.kitchen,
+            FakeTrack::new("Radio", Duration::from_secs(3600)),
+        );
+        held.release();
+    };
+    let (refused, ()) = tokio::join!(skip, switch);
+    assert_eq!(refused, NO_HANDOFF);
+    // From 60 seconds, landed on Radio.
+    assert_eq!(setup.household.position(&setup.kitchen).as_secs(), 90);
+    assert_eq!(proxy.progress_writes(), writes, "the skip wrote Progress");
+    ends_on_the_controls_evidence(&setup, &stream, identity, (30.0, false)).await;
+}
+
+/// Kitchen plays Radio while Bob's Pause is on its way: the Pause pauses Radio, and Bob's
+/// pause writes where the Handoff reliably was just before (60), not Radio's position. Its
+/// read of Radio after the Pause ends the Handoff with that 60 over a new sentinel.
+#[tokio::test]
+async fn takeover_seen_by_a_pause_after_pausing_survives_a_cleared_source() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    let (stream, identity) = tick_checking_the_key(&proxy, &setup).await;
+    let mut held = setup.household.hold_next_call(&setup.kitchen, "Pause");
+    let api = setup.bridge.api();
+    let pause = api.pause_group(&setup.bobs, setup.kitchen.uuid());
+    let switch = async {
+        held.arrived().await;
+        setup.household.play(
+            &setup.kitchen,
+            FakeTrack::new("Radio", Duration::from_secs(3600)),
+        );
+        held.release();
+    };
+    let (paused, ()) = tokio::join!(pause, switch);
+    assert_eq!(paused.state, TransportState::Paused);
+    assert_eq!(paused.position, Some(60.0));
+    assert_eq!(setup.household.position(&setup.kitchen).as_secs(), 0);
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((60.0, false))
+    );
+    setup
+        .set_progress(&setup.alice, &episode, 12.0, false)
+        .await;
+    ends_on_the_controls_evidence(&setup, &stream, identity, (60.0, false)).await;
+}
+
+/// A hint finds Radio on Kitchen; while Alice's key is checked, Kitchen stops telling its
+/// playback. The failed re-read is no restoration: the Radio read stays Takeover evidence, so
+/// the Handoff ends with the cached 30 and its stream is gone.
+#[tokio::test]
+async fn takeover_evidence_survives_a_failed_read_during_the_identity_check() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    let stream = alice_playing(&setup, 30).await;
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    setup.household.drop_notifications(true);
+    let mut identity = proxy.hold_next_identity_answer();
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack::new("Radio", Duration::from_secs(3600)),
+    );
+    setup.hint(1).await;
+    identity.answered().await;
+    setup
+        .household
+        .set_fault(&setup.kitchen, Fault::FailTransportInfo);
+    identity.release();
+    setup.wait_until_no_handoff().await;
+    assert_gone(&stream).await;
     setup
         .wait_for_progress(&setup.alice, &episode, (30.0, false))
         .await;

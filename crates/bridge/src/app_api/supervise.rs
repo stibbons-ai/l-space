@@ -13,9 +13,11 @@
 //! GENA source/topology hints are reconciled with current state, never applied as snapshots.
 //! Takeover evidence is a foreign track URL, else, with no track, a foreign selected source,
 //! or a healthy topology read showing the Group's membership changed; an empty, failed or
-//! incomplete read is none. A foreign source read stays this supervisor's evidence, across
-//! later empty or failed reads and reconciliations cut short, until the exact stream is read
-//! again (by it or a control); a replacement starts without it. A Takeover attempts final
+//! incomplete read is none. A foreign source read (by it or a control, refused or not) stays
+//! this supervisor's evidence, across later empty or failed reads and reconciliations cut
+//! short, until the exact stream is read again (by it or a control); one a control read wakes
+//! it to reconcile. A start replacing the Handoff first honors it for the replaced Handoff's
+//! final Progress; the new Handoff starts without it. A Takeover attempts final
 //! unfinished Progress before ending (never marked Finished by Audiobookshelf itself, as no
 //! natural end was seen), or preserves an already-known Finished update without rewriting one
 //! already completed. It never controls the new source. If the old stream is gone, its last
@@ -74,8 +76,8 @@ use store::{GroupHandoff, Handoff, Store, StreamId};
 use tokio::sync::watch;
 
 use super::{
-    Acting, Budget, CONTROL_TURN_TIME, Controls, Turns, Wanted, Wrote, foreign_source,
-    plays_stream, told_length,
+    Acting, Budget, CONTROL_TURN_TIME, Controls, Turns, Wanted, Wrote, plays_stream, sighting,
+    told_length,
 };
 
 /// How often a playing Handoff's Progress is written, on the Bridge's clock. A tick that finds
@@ -167,8 +169,9 @@ struct Known {
     /// Takeover's final Progress was attempted: only removing this exact stream from the store
     /// remains, retried without reading the Group again and never written again.
     finalized: bool,
-    /// A read found a foreign source, and none of this exact stream came after it: Takeover
-    /// evidence kept until the exact stream is read again, never handed to a replacement.
+    /// A read (the supervisor's or a control's) found a foreign source, and none of this exact
+    /// stream came after it: Takeover evidence kept until the exact stream is read again, and
+    /// honored by a replacement as `regrouped` is.
     foreign: bool,
 }
 
@@ -188,6 +191,9 @@ pub(super) struct Replaced {
     /// A healthy topology read showed the Group regrouped: Takeover, whatever the old stream
     /// does now.
     pub(super) regrouped: bool,
+    /// A read found a foreign source with none of the old stream since: Takeover, unless the
+    /// replacement's own read finds the old stream again.
+    pub(super) foreign: bool,
     /// What the supervisor last saw of the Group; none without a supervisor.
     last: Option<Seen>,
 }
@@ -379,6 +385,7 @@ impl<S: Store> Supervisors<S> {
             position: Some(known.position),
             settled: known.finalized || matches!(known.ending, Some(Ending::Store)),
             regrouped: known.regrouped,
+            foreign: known.foreign,
             last: Some(known.last),
         }
     }
@@ -399,6 +406,8 @@ impl<S: Store> Supervisors<S> {
     /// the end of the Item at once (logged), so neither a visit waiting for the turn nor a
     /// start replacing the Handoff acts on it. `position` is the caller's reliable old-stream
     /// position, if any; a resume from stopped must not cache the pre-resume stopped zero.
+    /// Takeover evidence comes only from the control's actual reads ([`Self::sighted`]),
+    /// never from this derived `playback`.
     pub(super) fn seen(&self, group: &str, playback: &Playback, position: Option<Duration>) {
         // The resulting state still schedules cadence writes after resume.
         let playing = playback
@@ -412,8 +421,6 @@ impl<S: Store> Supervisors<S> {
             };
             let mut known = lock(&running.known);
             known.last = seen;
-            // A successful control read this exact stream.
-            known.foreign = false;
             if let Some(position) = position {
                 known.position = position;
             }
@@ -427,6 +434,22 @@ impl<S: Store> Supervisors<S> {
             drop(known);
             running.seen.send_replace(());
         }
+    }
+
+    /// Tells the supervisor of `stream`'s Handoff on Group `group`, if that is the one
+    /// running, what a control's reads last showed of that exact stream, holding the Group's
+    /// turn: `foreign` sets Takeover evidence and wakes it to reconcile once it gets the turn,
+    /// the exact stream clears it.
+    pub(super) fn sighted(&self, group: &str, stream: &StreamId, foreign: bool) {
+        let running = self.lock();
+        let Some(running) = running
+            .get(group)
+            .filter(|running| running.stream == *stream)
+        else {
+            return;
+        };
+        lock(&running.known).foreign = foreign;
+        running.seen.send_replace(());
     }
 
     /// Forgets the supervisor of `stream` on Group `group`, which ended by itself.
@@ -584,6 +607,11 @@ impl<S: Store> Supervisor<S> {
                     }
                     // What a control saw is already what was last seen ([`Supervisors::seen`]).
                     seen.mark_unchanged();
+                    // A foreign source it read is reconciled at once ([`Supervisors::sighted`]).
+                    if self.known().foreign {
+                        event_due = Some(self.clock.now());
+                        reconcile = true;
+                    }
                     continue;
                 }
                 changed = events.changed() => {
@@ -1226,10 +1254,8 @@ impl<S: Store> Supervisor<S> {
     /// foreign source sets it, this exact stream clears it, an empty or failed read keeps it.
     fn foreign(&self, playback: Option<&sonos::Playback>) -> bool {
         let mut known = self.known();
-        match playback {
-            Some(playback) if plays_stream(playback, &self.stream) => known.foreign = false,
-            Some(playback) => known.foreign |= foreign_source(playback, &self.stream),
-            None => {}
+        if let Some(foreign) = playback.and_then(|playback| sighting(playback, &self.stream)) {
+            known.foreign = foreign;
         }
         known.foreign
     }

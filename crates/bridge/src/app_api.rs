@@ -1168,10 +1168,17 @@ impl<S: Store> AppApi<S> {
             let not_done = "a control not sent";
             let _turn = turn.take(&task_group, CONTROL_TURN_TIME, not_done).await?;
             let finalized = supervisors.finalized(&task_group);
-            let controlled = controls.control(&task_group, control, finalized).await;
-            // Still holding the turn, so the supervisor told is this Handoff's.
+            let mut sighted = None;
+            let controlled = controls
+                .control(&task_group, control, finalized, &mut sighted)
+                .await;
+            // Still holding the turn, so the supervisor told is this Handoff's. What the
+            // control's reads showed of the exact stream counts refused or not.
             if let Ok((playback, position)) = &controlled {
                 supervisors.seen(&task_group, playback, *position);
+            }
+            if let Some((stream, foreign)) = sighted {
+                supervisors.sighted(&task_group, &stream, foreign);
             }
             controlled.map(|(playback, _)| playback)
         })
@@ -1563,12 +1570,14 @@ impl<S: Store> Controls<S> {
     /// [`sonos::CONTROL_TIMEOUT`] in all, its requests to the Library Server
     /// [`CONTROL_LIBRARY_SERVER_TIME`]; a write that fails or runs out of time is logged and
     /// otherwise left alone, as the Group already did what was asked, except that a key the
-    /// Library Server rejects is revoked, which ends the Handoff.
+    /// Library Server rejects is revoked, which ends the Handoff. Each of its reads of the
+    /// Group, refused or not, is recorded in `sighted` ([`sight`]).
     async fn control(
         &self,
         group: &str,
         control: Control,
         finalized: Option<store::StreamId>,
+        sighted: &mut Option<(store::StreamId, bool)>,
     ) -> Result<(Playback, Option<Duration>), ApiError> {
         // Before any Sonos call: its supervisor names only the Group's current Handoff, which
         // a Group that can't be read must not turn into a Sonos error.
@@ -1583,7 +1592,7 @@ impl<S: Store> Controls<S> {
         let mut reliable = supervise::reliable_position(&playback).is_some()
             || matches!(control, Control::Skip(_));
         let controlled = async {
-            let found = self.playing_handoff(group, &playback).await?;
+            let found = self.playing_handoff(group, &playback, sighted).await?;
             let duration = told_length(&playback);
             let position = playback.position.map(|position| position.as_secs_f64());
             let asked = match control {
@@ -1612,7 +1621,9 @@ impl<S: Store> Controls<S> {
                 Control::Pause => {
                     self.act(group, control, &mut group_time, self.sonos.pause(group))
                         .await?;
-                    let paused = self.paused_at(group, &found.stream, &mut group_time).await;
+                    let paused = self
+                        .paused_at(group, &found.stream, &mut group_time, sighted)
+                        .await;
                     // The written position is the one the supervisor caches: both reliable.
                     let Some(position) = paused.or(position.filter(|_| reliable)) else {
                         tracing::warn!(
@@ -1643,7 +1654,8 @@ impl<S: Store> Controls<S> {
                     })
                 }
                 Control::Skip(skip) => {
-                    self.skip(group, skip, &found, playback, group_time, library_time)
+                    let times = (group_time, library_time);
+                    self.skip(group, skip, &found, playback, times, sighted)
                         .await
                 }
             }
@@ -1674,14 +1686,15 @@ impl<S: Store> Controls<S> {
     /// Item is gone there), the skip is refused with [`ApiError::LibraryServerUnreachable`].
     /// When it answers but knows no length either, the skip is refused with
     /// [`ApiError::LengthUnknown`]. Either way nothing is sent to the Group and nothing written.
+    /// Its reads are recorded in `sighted` ([`sight`]).
     async fn skip(
         &self,
         group: &str,
         skip: Skip,
         found: &GroupHandoff,
         mut playback: sonos::Playback,
-        mut group_time: Budget,
-        mut library_time: Budget,
+        (mut group_time, mut library_time): (Budget, Budget),
+        sighted: &mut Option<(store::StreamId, bool)>,
     ) -> Result<Playback, ApiError> {
         let active = &found.active;
         let no_position = || {
@@ -1724,6 +1737,7 @@ impl<S: Store> Controls<S> {
             acting = Some(checked.acting);
             // The Group moved on while the Library Server answered: skip from where it is now.
             playback = self.playback(group, &mut group_time).await?;
+            sight(sighted, &playback, &found.stream);
             ensure_plays(group, &playback, &found.stream)?;
         }
         let position = playback.position.ok_or_else(no_position)?;
@@ -1740,6 +1754,7 @@ impl<S: Store> Controls<S> {
         // its target is the Handoff's only if the Group still plays the Handoff's stream.
         // Nothing undoes a Seek the player already applied.
         let after = self.playback(group, &mut group_time).await?;
+        sight(sighted, &after, &found.stream);
         ensure_plays(group, &after, &found.stream)?;
         let acting = match acting {
             Some(acting) => acting,
@@ -1776,12 +1791,13 @@ impl<S: Store> Controls<S> {
 
     /// Where Group `group` tells it is, read right after a pause within `time`, if it still
     /// plays `stream` and tells a reliable position there ([`supervise::reliable_position`]);
-    /// none otherwise.
+    /// none otherwise. The read is recorded in `sighted` ([`sight`]).
     async fn paused_at(
         &self,
         group: &str,
         stream: &store::StreamId,
         time: &mut Budget,
+        sighted: &mut Option<(store::StreamId, bool)>,
     ) -> Option<f64> {
         let read = match time.spend(self.sonos.playback(group)).await {
             Some(Ok(read)) => read,
@@ -1797,6 +1813,7 @@ impl<S: Store> Controls<S> {
                 return None;
             }
         };
+        sight(sighted, &read, stream);
         let plays_handoff = plays_stream(&read, stream);
         let position = supervise::reliable_position(&read).filter(|_| plays_handoff);
         if position.is_none() {
@@ -1842,11 +1859,12 @@ impl<S: Store> Controls<S> {
     }
 
     /// The active Handoff on Group `group`, if the Group plays its stream (`playback`, as read
-    /// just before); [`ApiError::NoHandoff`] otherwise.
+    /// just before, recorded in `sighted` ([`sight`])); [`ApiError::NoHandoff`] otherwise.
     async fn playing_handoff(
         &self,
         group: &str,
         playback: &sonos::Playback,
+        sighted: &mut Option<(store::StreamId, bool)>,
     ) -> Result<GroupHandoff, ApiError> {
         let Some(found) = self
             .store
@@ -1857,6 +1875,7 @@ impl<S: Store> Controls<S> {
             tracing::info!(group, "a control for a Group without a Handoff");
             return Err(ApiError::NoHandoff);
         };
+        sight(sighted, playback, &found.stream);
         ensure_plays(group, playback, &found.stream)?;
         Ok(found)
     }
@@ -1868,15 +1887,16 @@ impl<S: Store> Controls<S> {
     /// supervisor's final Progress is settled (Finished written or its tries run out and
     /// logged as lost, or Takeover's final Progress attempted). A Group playing or paused on
     /// that stream supplies its current position; a stopped one may tell 0 there. Takeover, a
-    /// regroup the supervisor confirmed for this exact stream or a Group on any other source
-    /// ([`foreign_source`]), gets the supervisor's pending Finished, else the position the
-    /// Group reliably tells on that stream, else the supervisor's cached reliable old-stream
-    /// position, never marked Finished by Audiobookshelf itself and never the foreign
-    /// source's; after a confirmed regroup, the Group's read gets at most half of `time`, so
-    /// one that doesn't answer still leaves the write its time. Otherwise, a Group stopped on
-    /// that stream after playing to the end of the Item gets Progress at the end written
-    /// Finished: the supervisor's pending Finished write, or, when it hadn't found the Group
-    /// stopped yet, one by the supervisor's rule on what it last saw of the Group
+    /// regroup the supervisor confirmed for this exact stream or a foreign source
+    /// ([`sighting`]) read now, or by the supervisor or a control with no read of this exact
+    /// stream since (this one included), gets the supervisor's pending Finished, else the
+    /// position the Group reliably tells on that stream, else the supervisor's cached reliable
+    /// old-stream position, never marked Finished by Audiobookshelf itself and never the
+    /// foreign source's; with either evidence known before, the Group's read gets at most half
+    /// of `time`, so one that doesn't answer still leaves the write its time. Otherwise, a
+    /// Group stopped on that stream after playing to the end of the Item gets Progress at the
+    /// end written Finished: the supervisor's pending Finished write, or, when it hadn't found
+    /// the Group stopped yet, one by the supervisor's rule on what it last saw of the Group
     /// ([`supervise::Replaced::finished_at_stop`], timed on `clock`). A Group stopped there
     /// short of the end, or not read often enough near it to tell, gets nothing written. With
     /// no `time` at all, nothing is tried. Anything else, a failure or running out of time is
@@ -1926,8 +1946,8 @@ impl<S: Store> Controls<S> {
         let mut time = Budget(time);
         // Where the Group is when asked.
         let at = clock.now();
-        // After a confirmed regroup, the read leaves at least half the time to the write.
-        let reserved = if known.regrouped {
+        // With Takeover evidence known, the read leaves at least half the time to the write.
+        let reserved = if known.regrouped || known.foreign {
             time.0 - time.0 / 2
         } else {
             Duration::ZERO
@@ -1936,14 +1956,15 @@ impl<S: Store> Controls<S> {
         let playback = self.playback(group, &mut time).await;
         time.0 += reserved;
         // Takeover evidence: a regroup confirmed for this exact stream, whatever the Group
-        // tells now, or a foreign source. A replacement can hold the turn while Takeover
-        // checks identity; it owns the displaced Handoff's final write before stopping that
-        // supervisor.
-        if known.regrouped
-            || playback
-                .as_ref()
-                .is_ok_and(|playback| foreign_source(playback, &replaced.stream))
-        {
+        // tells now, or a foreign source, unless this read finds the exact stream again. A
+        // replacement can hold the turn while Takeover checks identity; it owns the displaced
+        // Handoff's final write before stopping that supervisor.
+        let foreign = playback
+            .as_ref()
+            .ok()
+            .and_then(|playback| sighting(playback, &replaced.stream))
+            .unwrap_or(known.foreign);
+        if known.regrouped || foreign {
             let fresh = playback
                 .as_ref()
                 .ok()
@@ -2481,6 +2502,30 @@ fn plays_stream(playback: &sonos::Playback, stream: &store::StreamId) -> bool {
 fn foreign_source(playback: &sonos::Playback, stream: &store::StreamId) -> bool {
     let uri = playback.uri.as_deref().or(playback.source.as_deref());
     uri.is_some_and(|uri| stream::stream_in_url(uri) != Some(*stream))
+}
+
+/// The Takeover evidence one read of what a Group plays (`playback`) gives on `stream`, a
+/// Handoff's: `Some(true)` a foreign source ([`foreign_source`]), `Some(false)` this exact
+/// stream, which clears earlier foreign evidence; none for an empty read, which, as a failed
+/// one, keeps whatever evidence came before.
+fn sighting(playback: &sonos::Playback, stream: &store::StreamId) -> Option<bool> {
+    if plays_stream(playback, stream) {
+        return Some(false);
+    }
+    foreign_source(playback, stream).then_some(true)
+}
+
+/// Records in `sighted` what a control's read `playback` showed of `stream`, its Handoff's
+/// ([`sighting`]), if it told either way: the last such read of a control, in read order, is
+/// what its supervisor learns ([`supervise::Supervisors::sighted`]).
+fn sight(
+    sighted: &mut Option<(store::StreamId, bool)>,
+    playback: &sonos::Playback,
+    stream: &store::StreamId,
+) {
+    if let Some(foreign) = sighting(playback, stream) {
+        *sighted = Some((*stream, foreign));
+    }
 }
 
 /// `base_url` (already normalized), if it is one of `library_servers`'.
