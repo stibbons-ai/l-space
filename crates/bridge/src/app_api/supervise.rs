@@ -239,16 +239,20 @@ pub(super) fn takeover_progress(
     cached: Option<Duration>,
     length: Option<f64>,
 ) -> Option<ProgressUpdate> {
-    let replayed = exact.is_some_and(|playback| {
-        matches!(
-            playback.state,
-            sonos::TransportState::Playing | sonos::TransportState::Paused
-        )
-    });
+    let replayed = exact.is_some_and(played_again);
     finished.filter(|_| !replayed).or_else(|| {
         let position = exact.and_then(reliable_position).or(cached)?;
         Some(ProgressUpdate::at(position.as_secs_f64(), length).never_finished())
     })
+}
+
+/// Whether `playback`, a read of a Handoff's exact stream, finds it played again past a
+/// pending end of its Item: playing or paused, as an ordinary visit takes it.
+pub(super) fn played_again(playback: &sonos::Playback) -> bool {
+    matches!(
+        playback.state,
+        sonos::TransportState::Playing | sonos::TransportState::Paused
+    )
 }
 
 /// Whether `current`, a Group in a complete topology, has other members than `members`, the
@@ -481,12 +485,14 @@ impl<S: Store> Supervisors<S> {
     /// running, what a control's reads last showed of that exact stream, holding the Group's
     /// turn: `foreign` sets Takeover evidence and wakes it to reconcile once it gets the turn,
     /// the exact stream clears it. `position`, the last reliable position they read on that
-    /// stream, if any, is cached as one.
+    /// stream, if any, is cached as one. `replayed`, any of them found that stream played
+    /// again ([`played_again`]), drops what was left of the end of the Item, as a visit would.
     pub(super) fn sighted(
         &self,
         group: &str,
         stream: &StreamId,
         foreign: bool,
+        replayed: bool,
         position: Option<Duration>,
     ) {
         let running = self.lock();
@@ -500,6 +506,13 @@ impl<S: Store> Supervisors<S> {
         known.foreign = foreign;
         if let Some(position) = position {
             known.position = position;
+        }
+        if replayed {
+            drop_ending(
+                &mut known,
+                &running.handoff,
+                "a control read the Handoff played again",
+            );
         }
         drop(known);
         running.seen.send_replace(());

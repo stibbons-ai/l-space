@@ -1191,7 +1191,13 @@ impl<S: Store> AppApi<S> {
             }
             if let Some(sighted) = sighted {
                 let position = sighted.position.filter(|_| controlled.is_err());
-                supervisors.sighted(&task_group, &sighted.stream, sighted.foreign, position);
+                supervisors.sighted(
+                    &task_group,
+                    &sighted.stream,
+                    sighted.foreign,
+                    sighted.replayed,
+                    position,
+                );
             }
             controlled.map(|(playback, _)| playback)
         })
@@ -2534,6 +2540,8 @@ struct Sighted {
     stream: store::StreamId,
     /// The last read telling either way found a foreign source ([`sighting`]).
     foreign: bool,
+    /// Any read found `stream` itself played again ([`supervise::played_again`]).
+    replayed: bool,
     /// The last reliable position read on `stream` ([`supervise::reliable_position`]), if any;
     /// never a foreign source's, nor a Seek's target.
     position: Option<Duration>,
@@ -2548,9 +2556,12 @@ fn sight(sighted: &mut Option<Sighted>, playback: &sonos::Playback, stream: &sto
         let position = supervise::reliable_position(playback)
             .filter(|_| !foreign)
             .or(sighted.and_then(|sighted| sighted.position));
+        let replayed = (!foreign && supervise::played_again(playback))
+            || sighted.is_some_and(|sighted| sighted.replayed);
         *sighted = Some(Sighted {
             stream: *stream,
             foreign,
+            replayed,
             position,
         });
     }

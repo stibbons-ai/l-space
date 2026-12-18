@@ -2555,6 +2555,116 @@ async fn a_replacement_after_the_old_stream_plays_again_drops_a_pending_finished
     );
 }
 
+/// As above, but Kitchen is then paused outside the App, unseen too: paused on the exact
+/// stream is played again, so the regroup still ends the Handoff with 5, not Finished.
+#[tokio::test]
+async fn takeover_after_the_old_stream_paused_again_drops_a_pending_finished() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let old = played_again_with_finished_pending(&proxy, &setup).await;
+    setup.household.pause(&setup.kitchen);
+    assert_eq!(
+        setup.household.transport_state(&setup.kitchen),
+        "PAUSED_PLAYBACK"
+    );
+    setup.household.join(&setup.office, &setup.kitchen);
+    setup.hint(1).await;
+    setup.wait_until_no_handoff().await;
+    assert_gone(&old).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &setup.episode(0)).await,
+        Some((5.0, false))
+    );
+}
+
+/// As above, but Bob pauses the replay at 5 from the App, then Kitchen switches to Radio: the
+/// Pause's own read of the exact stream playing drops the pending Finished, so Takeover ends
+/// the Handoff with 5.
+#[tokio::test]
+async fn takeover_after_a_pause_of_the_replayed_stream_drops_a_pending_finished() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let old = played_again_with_finished_pending(&proxy, &setup).await;
+    setup.pause().await;
+    assert_eq!(setup.household.position(&setup.kitchen).as_secs(), 5);
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack::new("Radio", Duration::from_secs(3600)),
+    );
+    setup.advance(30).await;
+    setup.wait_until_no_handoff().await;
+    assert_gone(&old).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &setup.episode(0)).await,
+        Some((5.0, false))
+    );
+}
+
+/// As above, but Bob's forward skip reads the replay at 5 and Kitchen switches to Radio while
+/// its Seek is on its way: the skip is refused and writes nothing, yet its read of the exact
+/// stream playing drops the pending Finished, so Takeover ends the Handoff with 5.
+#[tokio::test]
+async fn takeover_after_a_refused_skip_of_the_replayed_stream_drops_a_pending_finished() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let old = played_again_with_finished_pending(&proxy, &setup).await;
+    let writes = proxy.progress_writes();
+    let mut held = setup.household.hold_next_call(&setup.kitchen, "Seek");
+    let api = setup.bridge.api();
+    let skip = api.control_error(
+        &setup.bobs,
+        setup.kitchen.uuid(),
+        GroupControl::Skip(Skip::Forward30),
+    );
+    let switch = async {
+        held.arrived().await;
+        setup.household.play(
+            &setup.kitchen,
+            FakeTrack::new("Radio", Duration::from_secs(3600)),
+        );
+        held.release();
+    };
+    let (refused, ()) = tokio::join!(skip, switch);
+    assert_eq!(refused, NO_HANDOFF);
+    assert_eq!(proxy.progress_writes(), writes, "the skip wrote Progress");
+    setup.advance(30).await;
+    setup.wait_until_no_handoff().await;
+    assert_gone(&old).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &setup.episode(0)).await,
+        Some((5.0, false))
+    );
+}
+
+/// Alice's Finished write is still due with Kitchen stopped at the end; Bob skips back from
+/// the App, which leaves Kitchen stopped: not played again, so Takeover still writes Finished.
+#[tokio::test]
+async fn takeover_after_a_skip_on_the_stopped_group_keeps_a_pending_finished() {
+    let (proxy, setup) = setup_with_proxy().await;
+    eventually("leases never established", WITHIN, async || {
+        setup.household.subscriptions().len() == 4
+    })
+    .await;
+    setup.household.drop_notifications(true);
+    setup.ended_with_finished_failing(&proxy, usize::MAX).await;
+    let old = setup.household.uri(&setup.kitchen).unwrap();
+    setup
+        .bridge
+        .api()
+        .skip_group(&setup.bobs, setup.kitchen.uuid(), Skip::Back15)
+        .await;
+    assert_eq!(setup.household.transport_state(&setup.kitchen), "STOPPED");
+    proxy.fail_progress_writes(0);
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack::new("Radio", Duration::from_secs(3600)),
+    );
+    setup.advance(30).await;
+    setup.wait_until_no_handoff().await;
+    assert_gone(&old).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &setup.episode(0)).await,
+        Some((EPISODE_DURATIONS[0], true))
+    );
+}
+
 /// With notifications dropped: Alice's Handoff played to its end, its Finished write failed
 /// and still due, then Kitchen resumed on the old stream outside the App and played to 5
 /// seconds, unseen by supervision; the Library Server takes writes again. Returns the stream.
@@ -3335,6 +3445,92 @@ async fn takeover_seen_only_by_a_starts_topology_read_is_never_finished() {
     assert_eq!(
         setup.progress(&setup.alice, &episode).await,
         Some((605.0, false))
+    );
+}
+
+/// Alice's start takes the baseline of her Handoff X, then its topology read is held; Office
+/// joins and Bob's start replaces X with Y, which plays on to 905 of 900. Released, Alice's
+/// read is complete and changed against X's baseline, but X is gone: Y is replaced as usual,
+/// Finished, not as a Takeover.
+#[tokio::test]
+async fn a_starts_regroup_evidence_never_applies_to_a_later_handoff() {
+    let (_proxy, setup) = setup_with_proxy().await;
+    setup.start(&setup.alices, &setup.episode(0), None).await;
+    setup.advance(15).await;
+    let x = setup.household.uri(&setup.kitchen).unwrap();
+    setup
+        .set_progress(&setup.bob, &setup.episode(1), 890.0, false)
+        .await;
+    setup.household.drop_notifications(true);
+    let mut held = setup
+        .household
+        .hold_next_call(&setup.kitchen, "GetZoneGroupState");
+    let api = setup.bridge.api();
+    let third = setup.episode(2);
+    let alices_start = api.start_handoff(&setup.alices, &third, setup.kitchen.uuid());
+    let bobs_start = async {
+        tokio::time::timeout(Duration::from_secs(3), held.arrived())
+            .await
+            .expect("Alice's start never read the topology");
+        setup.household.join(&setup.office, &setup.kitchen);
+        setup
+            .bridge
+            .api()
+            .start_handoff(&setup.bobs, &setup.episode(1), setup.kitchen.uuid())
+            .await;
+        setup.household.fetched(&setup.kitchen).await;
+        let y = setup.household.uri(&setup.kitchen).unwrap();
+        assert_ne!(y, x);
+        setup.clock.advance(Duration::from_secs(15));
+        assert_eq!(setup.household.transport_state(&setup.kitchen), "PLAYING");
+        assert_eq!(setup.household.position(&setup.kitchen).as_secs(), 905);
+        held.release();
+        y
+    };
+    let (_, y) = tokio::join!(alices_start, bobs_start);
+    assert_gone(&x).await;
+    assert_gone(&y).await;
+    assert_eq!(
+        setup
+            .progress(&setup.alice, &setup.episode(0))
+            .await
+            .map(|(_, finished)| finished),
+        Some(false)
+    );
+    assert_eq!(
+        setup.progress(&setup.bob, &setup.episode(1)).await,
+        Some((905.0, true))
+    );
+}
+
+/// Alice's Handoff baselined {Kitchen, Bedroom} and plays on to 605 of 600, unseen; Bedroom's
+/// topology turns malformed, so Bob's start reads an incomplete topology leaving it out. That
+/// is no Takeover evidence: Bob's start replaces Alice's Handoff as usual, Finished.
+#[tokio::test]
+async fn a_starts_incomplete_topology_read_is_never_takeover_evidence() {
+    let (_proxy, setup) = setup_with_proxy().await;
+    let bedroom = setup.household.add_player("Bedroom");
+    setup.household.join(&bedroom, &setup.kitchen);
+    let episode = setup.episode(0);
+    setup
+        .set_progress(&setup.alice, &episode, 590.0, false)
+        .await;
+    setup.start(&setup.alices, &episode, None).await;
+    setup.advance_and_settle(15).await;
+    assert_eq!(setup.household.position(&setup.kitchen).as_secs(), 605);
+    setup.household.drop_notifications(true);
+    setup
+        .household
+        .set_fault(&bedroom, Fault::MalformedTopology);
+    setup
+        .bridge
+        .api()
+        .start_handoff_from_start(&setup.bobs, &setup.episode(1), setup.kitchen.uuid())
+        .await;
+    assert_bobs_handoff_listed(&setup).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((605.0, true))
     );
 }
 
