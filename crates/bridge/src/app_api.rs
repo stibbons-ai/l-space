@@ -685,15 +685,15 @@ impl<S: Store> AppApi<S> {
         // snapshot baselines the new Handoff.
         let (groups, complete) =
             tokio::time::timeout(sonos::CONTROL_TIMEOUT, self.sonos.topology())
-            .await
-            .map_err(|_| {
-                tracing::warn!(group, "topology for a Handoff start timed out");
-                ApiError::GroupFailed
-            })?
-            .map_err(|error| {
-                tracing::warn!(group, %error, "topology for a Handoff start failed");
-                sonos_error(error)
-            })?;
+                .await
+                .map_err(|_| {
+                    tracing::warn!(group, "topology for a Handoff start timed out");
+                    ApiError::GroupFailed
+                })?
+                .map_err(|error| {
+                    tracing::warn!(group, %error, "topology for a Handoff start failed");
+                    sonos_error(error)
+                })?;
         let Some(current) = groups.iter().find(|found| found.id == group) else {
             return Err(ApiError::GroupNotFound);
         };
