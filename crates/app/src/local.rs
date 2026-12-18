@@ -27,7 +27,8 @@
 //!
 //! The end (Stop, the end of the Item, a player failure) stops the player at once. If it
 //! couldn't reach the Bridge, it is kept, in memory only, and sent again every
-//! [`REPORT_EVERY`], and before the next start ([`LocalPlayback::stop`]), until the Bridge
+//! [`REPORT_EVERY`], before the next start ([`LocalPlayback::stop`]), and before the App marks
+//! its Item or plays it on a Group ([`LocalPlayback::land_end`]), until the Bridge
 //! answers it: it wins over every report before it, whichever way the position moved. One end
 //! at most waits, that of the Local session started last; another start, leaving the session
 //! ([`LocalPlayback::forget`], which also waits until any end already handed to the sender
@@ -284,6 +285,8 @@ enum Command {
     /// Answers whether something was loaded to take it.
     Speed(Speed, oneshot::Sender<bool>),
     Stop(oneshot::Sender<Result<(), ApiError>>),
+    /// As [`Command::Stop`] with nothing playing, for the end of this Item only.
+    Land(ItemId, oneshot::Sender<Result<(), ApiError>>),
     Forget(oneshot::Sender<()>),
 }
 
@@ -346,6 +349,8 @@ impl Debug for Answer {
 /// The end of the Local session started last, until the Bridge answered it other than
 /// `bridge_unreachable`.
 struct Ending {
+    /// The Item it played.
+    item: ItemId,
     report: Report,
     /// Whether an attempt couldn't reach the Bridge: a later one is a retry.
     retried: bool,
@@ -502,6 +507,15 @@ impl LocalPlayback {
         self.ask(Command::Stop).await?
     }
 
+    /// Has the end of Item `item`'s Local playback, if one is on its way or waits for the
+    /// Bridge, land first, for an action about to write or read its Progress; answers how
+    /// that went, else `Ok` at once. One that still can't reach the Bridge keeps waiting, sent
+    /// again on the timer. Leaves anything playing, and any other Item's end, as they are.
+    pub async fn land_end(&self, item: &ItemId) -> Result<(), ApiError> {
+        self.ask(|answer| Command::Land(item.clone(), answer))
+            .await?
+    }
+
     /// Drops an end still waiting for the Bridge, never to be sent: its session is left.
     /// Call after [`LocalPlayback::stop`], which sends it one last time. Answers only once
     /// every call already handed to the sender (a retry the timer queued meanwhile) is
@@ -653,6 +667,18 @@ impl Task {
                 } else {
                     self.settling += 1;
                     self.send(Outgoing::Settle(answer));
+                }
+            }
+            Command::Land(item, answer) => {
+                if self
+                    .ending
+                    .as_ref()
+                    .is_some_and(|ending| ending.item == item)
+                {
+                    self.settling += 1;
+                    self.send(Outgoing::Settle(answer));
+                } else {
+                    let _ = answer.send(Ok(()));
                 }
             }
             Command::Forget(done) => {
@@ -897,7 +923,10 @@ impl Task {
     /// Ends Local playback at `position`: stops the player, and has its Local session end
     /// with that as the last report, its answer going to `answer` if given.
     fn end_at(&mut self, position: f64, answer: Option<oneshot::Sender<Result<(), ApiError>>>) {
-        let Some(report) = self.report_at(position) else {
+        let Some((report, item)) = self
+            .report_at(position)
+            .zip(self.shared.read(|now| now.item.clone()))
+        else {
             if let Some(answer) = answer {
                 let _ = answer.send(Ok(()));
             }
@@ -905,6 +934,7 @@ impl Task {
         };
         self.halt();
         self.ending = Some(Ending {
+            item,
             report: report.clone(),
             retried: false,
             sending: true,
@@ -1069,6 +1099,10 @@ mod tests {
             reports: 0,
             unsent: None,
             ending: Some(Ending {
+                item: ItemId {
+                    library_item: "item".to_owned(),
+                    episode: None,
+                },
                 report: Report {
                     stream: "/stream".to_owned(),
                     position: 30.0,

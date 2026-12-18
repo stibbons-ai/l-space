@@ -5635,6 +5635,160 @@ fn an_end_waiting_for_the_bridge_lands_before_the_next_start_reads_progress() {
     });
 }
 
+/// Back from where the Bridge was gone, the person marks the Item Finished before the end was
+/// tried again, or just as the timer tries it: the end goes out first, once, and never again
+/// over the mark.
+#[test]
+fn an_end_waiting_for_the_bridge_lands_before_a_mark() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let (front, log, down) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let episode = abs.seeded().episode(1);
+        for due in [false, true] {
+            let user = abs.new_user().await;
+            let Phone {
+                mut app, player, ..
+            } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+            stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+            let ends = ends_sent(&log).await;
+
+            down.store(false, Ordering::SeqCst);
+            if due {
+                clock.advance(REPORT_EVERY);
+            }
+            app.mark_finished(true).await;
+
+            assert_eq!(app.screen().notice(), None, "{due}");
+            assert_eq!(
+                abs.item_progress(&user, &episode).await,
+                Some((30.0, true)),
+                "{due}"
+            );
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+            clock.advance(REPORT_EVERY * 3);
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+            assert_eq!(
+                abs.item_progress(&user, &episode).await,
+                Some((30.0, true)),
+                "{due}"
+            );
+        }
+    });
+}
+
+/// As [`an_end_waiting_for_the_bridge_lands_before_a_mark`], playing the Item on a Group: the
+/// Group starts where the phone stopped, and the end never lands while it plays.
+#[test]
+fn an_end_waiting_for_the_bridge_lands_before_a_group_starts() {
+    let (household, _) = Household::with_manual_clock();
+    let kitchen = household.add_player("Kitchen");
+    let (bridge, abs) = bridge_with_household(&household);
+    let (front, log, down) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let episode = abs.seeded().episode(1);
+        for due in [false, true] {
+            let user = abs.new_user().await;
+            let Phone {
+                mut app, player, ..
+            } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+            stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+            let ends = ends_sent(&log).await;
+
+            down.store(false, Ordering::SeqCst);
+            if due {
+                clock.advance(REPORT_EVERY);
+            }
+            app.open_play_on().await;
+            app.play_on(kitchen.uuid()).await;
+
+            assert_eq!(
+                app.screen().notice(),
+                Some(&Notice::PlayingOn("Kitchen".to_owned())),
+                "{due}"
+            );
+            assert_eq!(
+                household.position(&kitchen),
+                Duration::from_secs(30),
+                "{due}"
+            );
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+            clock.advance(REPORT_EVERY * 3);
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+            assert_eq!(
+                abs.item_progress(&user, &episode).await,
+                Some((30.0, false)),
+                "{due}"
+            );
+            assert_eq!(household.transport_state(&kitchen), "PLAYING", "{due}");
+        }
+    });
+}
+
+/// The end still can't reach the Bridge though the rest does: marking the Item, or playing it
+/// on a Group, says the Bridge can't be reached and does nothing, so the end can't land over
+/// it later. The end keeps waiting; once it lands, both work.
+#[test]
+fn a_mark_or_group_start_waits_for_an_end_that_cant_reach_the_bridge() {
+    let (household, _) = Household::with_manual_clock();
+    let kitchen = household.add_player("Kitchen");
+    let (bridge, abs) = bridge_with_household(&household);
+    let down = Arc::new(AtomicBool::new(false));
+    let ends_down = Arc::new(AtomicBool::new(false));
+    let (all, ends_only) = (Arc::clone(&down), Arc::clone(&ends_down));
+    let bridge_address = bridge.url().strip_prefix("http://").unwrap();
+    let (front, log) = proxy_answering(bridge_address, move |_, request| {
+        let end = request.starts_with(b"POST /api/local/end ");
+        (all.load(Ordering::SeqCst) || end && ends_only.load(Ordering::SeqCst))
+            .then_some(b"".as_slice())
+    });
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone {
+            mut app, player, ..
+        } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+        stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+        let ends = ends_sent(&log).await;
+        ends_down.store(true, Ordering::SeqCst);
+        down.store(false, Ordering::SeqCst);
+
+        app.mark_finished(true).await;
+        assert_eq!(
+            app.screen().notice(),
+            Some(&Notice::Api(ApiError::BridgeUnreachable))
+        );
+        app.open_play_on().await;
+        app.play_on(kitchen.uuid()).await;
+        assert!(
+            matches!(app.screen(), Screen::PlayOn { .. }),
+            "{:?}",
+            app.screen()
+        );
+        assert_eq!(
+            app.screen().notice(),
+            Some(&Notice::Api(ApiError::BridgeUnreachable))
+        );
+        assert_eq!(household.uri(&kitchen), None);
+        assert_eq!(ends_sent(&log).await, ends + 2);
+        assert_eq!(
+            abs.item_progress(&user, &episode).await,
+            Some((60.0, false))
+        );
+
+        // Still waiting: it lands on the timer, then the Group starts where it stopped.
+        ends_down.store(false, Ordering::SeqCst);
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &episode, (30.0, false)).await;
+        assert_eq!(ends_sent(&log).await, ends + 3);
+        app.play_on(kitchen.uuid()).await;
+        assert_eq!(household.position(&kitchen), Duration::from_secs(30));
+        assert_eq!(ends_sent(&log).await, ends + 3);
+    });
+}
+
 /// The session token `request` goes out with.
 fn bearer(request: &[u8]) -> String {
     String::from_utf8_lossy(request)

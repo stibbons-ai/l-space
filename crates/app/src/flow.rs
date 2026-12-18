@@ -603,12 +603,16 @@ impl App {
     /// back failed: the Item, its podcast's episodes and Home are read again, as far as that
     /// works. On any other failure that keeps the session the screen stays as shown. Either way
     /// it says why; a mark whose answer was lost (the App gave up waiting, for example) may
-    /// still land on the Library Server, which opening the Item again shows.
+    /// still land on the Library Server, which opening the Item again shows. An end of the
+    /// Item's Local playback lands first ([`App::end_lands_first`]).
     pub async fn mark_finished(&mut self, finished: bool) {
         let Screen::Item { item, .. } = &self.screen else {
             return;
         };
         let id = item.id.clone();
+        if !self.end_lands_first(&id).await {
+            return;
+        }
         match self.call(api::mark_finished(id.clone(), finished)).await {
             Ok(item) => {
                 for screen in &mut self.back {
@@ -729,7 +733,8 @@ impl App {
     /// Item, noting where it plays; or shows why it could not start. A Group that is gone
     /// (`group_not_found`) has the picker list the Groups afresh, with that notice; if they
     /// can't be listed, the picker keeps its list and shows why instead (an ended session
-    /// leads to Login).
+    /// leads to Login). An end of the Item's Local playback lands first
+    /// ([`App::end_lands_first`]).
     pub async fn play_on(&mut self, group: &str) {
         let Screen::PlayOn {
             item,
@@ -745,6 +750,9 @@ impl App {
             .iter()
             .find(|listed| listed.id == group)
             .map_or_else(|| group.to_owned(), |listed| listed.name.clone());
+        if !self.end_lands_first(&id).await {
+            return;
+        }
         match self
             .call(api::start_handoff(id, group.to_owned(), Some(from_start)))
             .await
@@ -756,6 +764,24 @@ impl App {
             }
             Err(error @ ApiError::GroupNotFound) => self.relist_groups(error).await,
             Err(error) => self.failed(error).await,
+        }
+    }
+
+    /// Before an action writes or reads Item `id`'s Progress: an end of its Local playback on
+    /// its way, or waiting for the Bridge, lands first, so it can't land over the action's
+    /// write later. Returns whether the action goes on; if the end failed, the screen says why
+    /// instead (an ended session leads to Login). One that still can't reach the Bridge keeps
+    /// waiting for it, so the action can be tried again.
+    async fn end_lands_first(&mut self, id: &ItemId) -> bool {
+        let Some(local) = &self.local else {
+            return true;
+        };
+        match local.land_end(id).await {
+            Ok(()) => true,
+            Err(error) => {
+                self.failed(error).await;
+                false
+            }
         }
     }
 

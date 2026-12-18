@@ -386,43 +386,50 @@ async fn a_late_report_or_end_for_a_replaced_local_session_touches_nothing() {
     assert_eq!(setup.progress(&first_item).await, None);
 }
 
-/// A report still writing when the session starts Local playback again goes first: the start
-/// reads Progress after it, and the late write can't land over the replacement's reports. A
-/// late end on the replaced Local session then touches nothing.
+/// A report or end still writing when the session starts Local playback again goes first: the
+/// start reads Progress after it, and the late write can't land over the replacement's
+/// reports. A late end on the replaced Local session then touches nothing.
 #[tokio::test]
-async fn a_start_waits_for_a_report_on_its_way() {
+async fn a_start_waits_for_a_report_or_end_on_its_way() {
     let abs = Audiobookshelf::shared();
     let proxy = LibraryProxy::to(abs.base_url()).await;
     let setup = setup_on(Arc::clone(&abs), &proxy.url()).await;
-    let episode = setup.episode(0);
-    let first = setup.start(&episode).await;
-    setup.report(&first, LocalReport::Report, 100.0, None).await;
+    // A report, or the end (whose answer the App may have given up on), back to 40.
+    for (n, late) in [LocalReport::Report, LocalReport::End]
+        .into_iter()
+        .enumerate()
+    {
+        let episode = setup.episode(n);
+        let first = setup.start(&episode).await;
+        setup.report(&first, LocalReport::Report, 100.0, None).await;
 
-    // A report back to 40, held at the Library Server; the replacement starts meanwhile.
-    let held = proxy.hold_next_progress_write();
-    let writes = proxy.progress_writes();
-    let late = setup.report(&first, LocalReport::Report, 40.0, None);
-    let replace = async {
-        let arrived = async || proxy.progress_writes() > writes;
-        eventually("the late report's write never came", WITHIN, arrived).await;
-        let release = async {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            held.release().await;
+        // Held at the Library Server; the replacement starts meanwhile.
+        let held = proxy.hold_next_progress_write();
+        let writes = proxy.progress_writes();
+        let late = setup.report(&first, late, 40.0, None);
+        let replace = async {
+            let arrived = async || proxy.progress_writes() > writes;
+            eventually("the late write never came", WITHIN, arrived).await;
+            let release = async {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                held.release().await;
+            };
+            tokio::join!(setup.start(&episode), release).0
         };
-        tokio::join!(setup.start(&episode), release).0
-    };
-    let ((), second) = tokio::join!(late, replace);
+        let ((), second) = tokio::join!(late, replace);
 
-    assert_eq!(second.start_at, 40.0);
-    setup.report(&second, LocalReport::Report, 70.0, None).await;
-    assert_eq!(
-        setup
-            .report_error(&setup.session, &first.stream, LocalReport::End, 99.0)
-            .await,
-        NO_LOCAL_SESSION
-    );
-    assert_eq!(setup.progress(&episode).await, Some((70.0, false)));
-    assert_eq!(setup.status_of(&second.stream).await, StatusCode::OK);
+        assert_eq!(second.start_at, 40.0, "{n}");
+        setup.report(&second, LocalReport::Report, 70.0, None).await;
+        assert_eq!(
+            setup
+                .report_error(&setup.session, &first.stream, LocalReport::End, 99.0)
+                .await,
+            NO_LOCAL_SESSION,
+            "{n}"
+        );
+        assert_eq!(setup.progress(&episode).await, Some((70.0, false)), "{n}");
+        assert_eq!(setup.status_of(&second.stream).await, StatusCode::OK, "{n}");
+    }
 }
 
 #[tokio::test]
