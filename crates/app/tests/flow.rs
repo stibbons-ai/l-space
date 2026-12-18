@@ -5592,34 +5592,135 @@ fn an_end_or_player_failure_while_the_bridge_is_gone_lands_as_it_would_have() {
 }
 
 /// Back from where the Bridge was gone, the person plays the Item again before the end was
-/// tried again: it goes out first, so the start reads the position it stopped at.
+/// tried again, or just as the timer tries it: it goes out first, once, so the start reads the
+/// position it stopped at.
 #[test]
 fn an_end_waiting_for_the_bridge_lands_before_the_next_start_reads_progress() {
     let (bridge, abs, _) = bridge_with_abs();
     let (front, log, down) = bridge_behind_outage(&bridge);
     let clock = ManualClock::new();
     run(async || {
+        let episode = abs.seeded().episode(1);
+        for due in [false, true] {
+            let user = abs.new_user().await;
+            let Phone {
+                mut app, player, ..
+            } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+            stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+            let ends = ends_sent(&log).await;
+
+            down.store(false, Ordering::SeqCst);
+            if due {
+                clock.advance(REPORT_EVERY);
+            }
+            app.play_on_phone().await;
+
+            assert_eq!(app.screen(), &Screen::NowPlaying { notice: None }, "{due}");
+            assert_eq!(
+                player.media().map(|media| media.start_at),
+                Some(30.0),
+                "{due}"
+            );
+            assert_eq!(
+                abs.item_progress(&user, &episode).await,
+                Some((30.0, false)),
+                "{due}"
+            );
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+            // Nothing left of it: the new Local playback reports on.
+            clock.advance(REPORT_EVERY);
+            progress_becomes(&abs, &user, &episode, (60.0, false)).await;
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+        }
+    });
+}
+
+/// The session token `request` goes out with.
+fn bearer(request: &[u8]) -> String {
+    String::from_utf8_lossy(request)
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .starts_with("authorization:")
+                .then(|| line["authorization:".len()..].trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// The person's end waits for the Bridge while a save ends a session `log_in` replaced: one
+/// due while that takes the replaced session's token waits, then goes out with the selected
+/// session's, which stays logged in.
+#[test]
+fn an_end_due_while_a_replaced_session_ends_goes_out_as_the_selected_session() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let down = Arc::new(AtomicBool::new(false));
+    let sent_as = Arc::new(Mutex::new(Vec::new()));
+    let (dropped, noted) = (Arc::clone(&down), Arc::clone(&sent_as));
+    let bridge_address = bridge.url().strip_prefix("http://").unwrap();
+    // Between the App and the Bridge: ending a session takes a second; notes the token of
+    // every Local end, and drops Local reports and ends while `down`.
+    let (front, log) = proxy_answering(bridge_address, move |_, request| {
+        if request.starts_with(b"POST /api/logout ") {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let end = request.starts_with(b"POST /api/local/end ");
+        if end {
+            noted.lock().unwrap().push(bearer(request));
+        }
+        let local = end || request.starts_with(b"POST /api/local/report ");
+        (local && dropped.load(Ordering::SeqCst)).then_some(b"".as_slice())
+    });
+    let device = Device::new();
+    let clock = ManualClock::new();
+    run(async || {
         let user = abs.new_user().await;
         let episode = abs.seeded().episode(1);
         let Phone {
             mut app, player, ..
-        } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+        } = device.launch_playing(&clock).await;
+        app.submit_bridge_url(&front).await;
+        app.log_in(abs.base_url(), ApiKey::new(&user.api_key.key))
+            .await;
+        let replaced = session(&app);
+        device.fail_saves.store(true, Ordering::SeqCst);
+        log_in_elsewhere(&mut app, abs.base_url(), &user).await;
+        device.fail_saves.store(false, Ordering::SeqCst);
+        let current = session(&app);
+        open_episode(&mut app, &abs, 1).await;
         stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+        let ends = ends_sent(&log).await;
 
-        down.store(false, Ordering::SeqCst);
-        app.play_on_phone().await;
+        tokio::join!(app.set_language(LanguageChoice::German), async {
+            eventually("the replaced session is being ended", || {
+                requests(&log, "POST /api/logout ") == 1
+            })
+            .await;
+            // Sent once more before, still in vain.
+            assert_eq!(requests(&log, "POST /api/local/end "), ends + 1);
+            down.store(false, Ordering::SeqCst);
+            clock.advance(REPORT_EVERY);
+            assert_eq!(ends_sent(&log).await, ends + 1);
+        });
 
-        assert_eq!(app.screen(), &Screen::NowPlaying { notice: None });
-        assert_eq!(player.media().map(|media| media.start_at), Some(30.0));
-        assert_eq!(
-            abs.item_progress(&user, &episode).await,
-            Some((30.0, false))
+        // Once the selected session's token is back, without waiting for the timer.
+        progress_becomes(&abs, &user, &episode, (30.0, false)).await;
+        assert_eq!(ends_sent(&log).await, ends + 2);
+        let current_token = current.token.expose().to_owned();
+        assert!(
+            sent_as
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|token| *token == format!("Bearer {current_token}")),
+            "an end went out as another session"
         );
-        assert_eq!(ends_sent(&log).await, 2);
-        // Nothing left of it: the new Local playback reports on.
-        clock.advance(REPORT_EVERY);
-        progress_becomes(&abs, &user, &episode, (60.0, false)).await;
-        assert_eq!(ends_sent(&log).await, 2);
+        assert_eq!(session(&app).token.expose(), current_token);
+        assert_eq!(bridge.api().current_user(&current).await, current.user);
+        assert_eq!(
+            bridge.api().current_user_error(&replaced).await.1,
+            ApiError::SessionInvalid
+        );
+        assert!(!app.local_halted());
     });
 }
 
@@ -5679,24 +5780,37 @@ fn an_end_whose_answer_was_lost_is_done_once_and_quietly() {
 }
 
 /// An end that couldn't reach the Bridge belongs to its session: logging out, logging in as
-/// someone else on the same Library Server, or switching to another one sends it once more as
-/// that session, and drops it if that fails too; never sent as the session after.
+/// someone else on the same Library Server, or switching to another one, also while it is
+/// being tried again, waits for that try, sends it once more as that session, and drops it if
+/// that fails too; never sent as the session after.
 #[test]
 fn leaving_the_session_drops_an_end_waiting_for_the_bridge() {
     let (bridge, abs, second) = bridge_with_two_library_servers();
     let down = Arc::new(AtomicBool::new(false));
-    let dropped = Arc::clone(&down);
+    let hold = Arc::new(AtomicBool::new(false));
+    let sent_as = Arc::new(Mutex::new(Vec::new()));
+    let (dropped, held, noted) = (Arc::clone(&down), Arc::clone(&hold), Arc::clone(&sent_as));
     let bridge_address = bridge.url().strip_prefix("http://").unwrap();
-    // Between the App and the Bridge: drops Local playback's reports and ends while `down`.
+    // Between the App and the Bridge: notes the token of every Local end and holds it while
+    // `hold`; drops Local playback's reports and ends while `down`.
     let (front, log) = proxy_answering(bridge_address, move |_, request| {
-        let local = request.starts_with(b"POST /api/local/report ")
-            || request.starts_with(b"POST /api/local/end ");
+        let end = request.starts_with(b"POST /api/local/end ");
+        if end {
+            noted.lock().unwrap().push(bearer(request));
+            while held.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let local = end || request.starts_with(b"POST /api/local/report ");
         (local && dropped.load(Ordering::SeqCst)).then_some(b"".as_slice())
     });
     let clock = ManualClock::new();
     run(async || {
         let episode = abs.seeded().episode(1);
-        for change in ["log out", "log in as another", "switch"] {
+        for (change, in_flight) in ["log out", "log in as another", "switch"]
+            .into_iter()
+            .flat_map(|change| [(change, false), (change, true)])
+        {
             let (user, other) = (abs.new_user().await, abs.new_user().await);
             let Phone {
                 mut app, player, ..
@@ -5708,35 +5822,64 @@ fn leaving_the_session_drops_an_end_waiting_for_the_bridge() {
                 open_episode(&mut app, &abs, 1).await;
             }
             stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+            let token = format!("Bearer {}", session(&app).token.expose());
             let ends = ends_sent(&log).await;
+            sent_as.lock().unwrap().clear();
 
-            match change {
-                "log out" => {
-                    app.open_settings();
-                    app.log_out().await;
-                    app.log_in(abs.base_url(), ApiKey::new(&other.api_key.key))
-                        .await;
+            let leave = async {
+                match change {
+                    "log out" => {
+                        app.open_settings();
+                        app.log_out().await;
+                        app.log_in(abs.base_url(), ApiKey::new(&other.api_key.key))
+                            .await;
+                    }
+                    "log in as another" => {
+                        log_in_elsewhere(&mut app, abs.base_url(), &other).await;
+                    }
+                    _ => {
+                        app.open_settings();
+                        app.switch_to(&second).await;
+                    }
                 }
-                "log in as another" => {
-                    log_in_elsewhere(&mut app, abs.base_url(), &other).await;
-                }
-                _ => {
-                    app.open_settings();
-                    app.switch_to(&second).await;
-                }
+            };
+            if in_flight {
+                hold.store(true, Ordering::SeqCst);
+                clock.advance(REPORT_EVERY);
+                eventually("a retry on its way", || {
+                    requests(&log, "POST /api/local/end ") == ends + 1
+                })
+                .await;
+                tokio::join!(leave, async {
+                    // Nothing more goes out while it is on its way.
+                    assert_eq!(ends_sent(&log).await, ends + 1, "{change}");
+                    hold.store(false, Ordering::SeqCst);
+                });
+            } else {
+                leave.await;
             }
             assert_on_home(&app);
-            assert_eq!(ends_sent(&log).await, ends + 1, "{change}");
+            let sent = ends + 1 + usize::from(in_flight);
+            assert_eq!(ends_sent(&log).await, sent, "{change} {in_flight}");
 
             down.store(false, Ordering::SeqCst);
             clock.advance(REPORT_EVERY * 3);
-            assert_eq!(ends_sent(&log).await, ends + 1, "{change}");
+            assert_eq!(ends_sent(&log).await, sent, "{change} {in_flight}");
+            assert_eq!(
+                *sent_as.lock().unwrap(),
+                vec![token; sent - ends],
+                "{change} {in_flight}"
+            );
             assert_eq!(
                 abs.item_progress(&user, &episode).await,
                 Some((60.0, false)),
-                "{change}"
+                "{change} {in_flight}"
             );
-            assert_eq!(abs.item_progress(&other, &episode).await, None, "{change}");
+            assert_eq!(
+                abs.item_progress(&other, &episode).await,
+                None,
+                "{change} {in_flight}"
+            );
         }
     });
 }

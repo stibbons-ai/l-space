@@ -1304,9 +1304,12 @@ impl App {
         // The process-wide header carries `token` until the restore below, for every call: no
         // guard restores it if this future is dropped midway, which is safe while `act` runs
         // every action to its end, as the screen that started it stays until `act` sets the
-        // result. Local playback's sender task calls on its own, so callers end Local playback
-        // first (`log_out`), or put it off until Local playback has stopped, then wait for an
-        // end on its way (`end_replaced`).
+        // result. Local playback's sender task calls on its own: its calls are held back
+        // meanwhile, and go out with the selected session's token after.
+        let _calls = match &self.local {
+            Some(local) => Some(local.hold_calls().await),
+            None => None,
+        };
         authorize(Some(token));
         match self.call(api::logout()).await {
             Ok(()) => {}
@@ -1342,8 +1345,7 @@ impl App {
 
     /// Ends the sessions `log_in` replaced that the device no longer holds, on the Bridge that
     /// issued them; those of another Bridge are dropped unsent. While Local playback runs,
-    /// they wait until it has stopped and a Stop, a halt shown, or a save follows: its reports
-    /// would go out with their token meanwhile.
+    /// they wait until it has stopped and a Stop, a halt shown, or a save follows.
     async fn end_replaced(&mut self) {
         if self.unheld.is_empty() {
             return;
@@ -1358,8 +1360,8 @@ impl App {
             }
             // Nothing plays: this only waits for an end still on its way (or sends one waiting
             // for the Bridge once more), which goes out with the selected session's token; the
-            // task logged it if it's gone. One due while `end_session` swaps the token waits:
-            // the sender only sends as the session that started it.
+            // task logged it if it's gone. One due later waits while `end_session` swaps the
+            // token, then goes out with the selected session's.
             let _ = local.stop().await;
         }
         for (bridge_url, token) in std::mem::take(&mut self.unheld) {
