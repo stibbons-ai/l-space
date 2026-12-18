@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use api::{ItemId, Session, Skip, TransportState};
 use sonos::Sonos;
-use sonos_fake::{FakeTrack, Fault, Household, PlayerId};
+use sonos_fake::{FakeTrack, Fault, Household, PlayerId, Seek};
 
 use test_support::audiobookshelf::{AbsUser, Audiobookshelf, EPISODE_DURATIONS};
 use test_support::bridge::{
@@ -1089,6 +1089,59 @@ async fn a_key_rejected_on_a_finished_retry_is_revoked_ending_the_handoff() {
         setup.progress(&setup.alice, &episode).await,
         Some((590.0, false))
     );
+}
+
+#[tokio::test]
+async fn a_skip_after_a_failed_finished_write_drops_its_retry() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    setup.ended_with_finished_failing(&proxy, 1).await;
+
+    // Bob skips back on Kitchen, stopped at its start: the skip's Progress is written, and the
+    // Finished retry still due from before the seek is dropped, so the next visit writes nothing.
+    let kitchen = setup.kitchen.uuid();
+    let api = setup.bridge.api();
+    let skipped = api.skip_group(&setup.bobs, kitchen, Skip::Back15).await;
+    assert_eq!(skipped.position, Some(0.0));
+    let target = (0.0, false);
+    setup
+        .wait_for_progress(&setup.alice, &episode, target)
+        .await;
+    setup.advance_and_settle(30).await;
+    assert_eq!(setup.progress(&setup.alice, &episode).await, Some(target));
+    assert_eq!(setup.handoffs().await, 1);
+}
+
+/// Bob skips Alice's episode back on Kitchen while it reports transport state `state`: a
+/// single-file seek selects no file, so it goes ahead by time alone and its Progress is written.
+async fn a_single_file_skip_while_the_group_is(state: &'static str) {
+    let setup = setup().await;
+    let episode = setup.episode(0);
+    setup.start(&setup.alices, &episode, None).await;
+    setup.advance_and_settle(100).await;
+    setup.household.set_transport_state(&setup.kitchen, state);
+    let sought = setup.household.sought(&setup.kitchen).len();
+    let kitchen = setup.kitchen.uuid();
+    let api = setup.bridge.api();
+    let skipped = api.skip_group(&setup.bobs, kitchen, Skip::Back15).await;
+    assert_eq!(skipped.position, Some(85.0));
+    assert_eq!(
+        setup.household.sought(&setup.kitchen)[sought..],
+        [Seek::new("REL_TIME", "0:01:25")]
+    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (85.0, false))
+        .await;
+}
+
+#[tokio::test]
+async fn a_single_file_skip_while_the_group_transitions_goes_ahead() {
+    a_single_file_skip_while_the_group_is("TRANSITIONING").await;
+}
+
+#[tokio::test]
+async fn a_single_file_skip_in_an_unknown_transport_state_goes_ahead() {
+    a_single_file_skip_while_the_group_is("SOMETHING_ELSE").await;
 }
 
 #[tokio::test]
