@@ -5448,11 +5448,23 @@ async fn on_episode_through(
     abs: &Audiobookshelf,
     n: usize,
 ) -> Phone {
+    on_episode_of(front, abs.base_url(), user, clock, abs, n).await
+}
+
+/// As [`on_episode_through`], logging in on the Library Server at `library_server`.
+async fn on_episode_of(
+    front: &str,
+    library_server: &str,
+    user: &AbsUser,
+    clock: &ManualClock,
+    abs: &Audiobookshelf,
+    n: usize,
+) -> Phone {
     let mut phone = Device::new().launch_playing(clock).await;
     phone.app.submit_bridge_url(front).await;
     phone
         .app
-        .log_in(abs.base_url(), ApiKey::new(&user.api_key.key))
+        .log_in(library_server, ApiKey::new(&user.api_key.key))
         .await;
     open_episode(&mut phone.app, abs, n).await;
     phone
@@ -5533,8 +5545,876 @@ fn the_newest_position_lands_once_the_bridge_is_back() {
     });
 }
 
+/// The ends that reached the network after [`QUIET`].
+async fn ends_sent(log: &ProxyLog) -> usize {
+    tokio::time::sleep(QUIET).await;
+    requests(log, "POST /api/local/end ")
+}
+
+/// On Now playing, with Progress written at 60 seconds, the Bridge goes (`down`), and the
+/// person pauses, skips back to 30 and stops: the player stops at once, the end can't reach
+/// the Bridge, and Progress stays at 60. Starts on the Item screen.
+async fn stopped_back_at_30_while_down(
+    app: &mut App,
+    player: &FakePlayer,
+    clock: &ManualClock,
+    abs: &Audiobookshelf,
+    user: &AbsUser,
+    down: &AtomicBool,
+) {
+    let episode = abs.seeded().episode(1);
+    app.play_on_phone().await;
+    clock.advance(REPORT_EVERY);
+    progress_becomes(abs, user, &episode, (30.0, false)).await;
+    clock.advance(REPORT_EVERY);
+    progress_becomes(abs, user, &episode, (60.0, false)).await;
+    down.store(true, Ordering::SeqCst);
+    app.toggle_local().await;
+    app.skip_local(LocalSkip::Back15).await;
+    app.skip_local(LocalSkip::Back15).await;
+    app.stop_local().await;
+    assert_eq!(player.media(), None);
+    assert!(
+        matches!(
+            app.screen(),
+            Screen::Item {
+                notice: Some(Notice::Api(ApiError::BridgeUnreachable)),
+                ..
+            }
+        ),
+        "{:?}",
+        app.screen()
+    );
+    assert_eq!(abs.item_progress(user, &episode).await, Some((60.0, false)));
+}
+
+/// Stopped after skipping back while the Bridge is gone: once it is back, the end lands on its
+/// own on the timer, once, over the further position written before; the next play on this
+/// phone goes on from where it stopped.
+#[test]
+fn an_end_that_couldnt_reach_the_bridge_lands_once_it_is_back() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let (front, log, down) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone {
+            mut app, player, ..
+        } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+        stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+        assert_eq!(ends_sent(&log).await, 1);
+
+        // Still gone: tried again on the timer, not before.
+        clock.advance(REPORT_EVERY - Duration::from_secs(1));
+        assert_eq!(ends_sent(&log).await, 1);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(ends_sent(&log).await, 2);
+        assert_eq!(
+            abs.item_progress(&user, &episode).await,
+            Some((60.0, false))
+        );
+
+        down.store(false, Ordering::SeqCst);
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &episode, (30.0, false)).await;
+        assert_eq!(ends_sent(&log).await, 3);
+        clock.advance(REPORT_EVERY * 3);
+        assert_eq!(ends_sent(&log).await, 3);
+        assert!(!app.local_halted());
+
+        app.play_on_phone().await;
+        assert_eq!(app.screen(), &Screen::NowPlaying { notice: None });
+        assert_eq!(player.media().map(|media| media.start_at), Some(30.0));
+    });
+}
+
+/// The Item ends, or the player fails, while the Bridge is gone: once it is back, the same
+/// Progress and Finished land as had the Bridge been there all along, and the App says the
+/// same.
+#[test]
+fn an_end_or_player_failure_while_the_bridge_is_gone_lands_as_it_would_have() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let (front, log, down) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let episode = abs.seeded().episode(1);
+        for (event, expected) in [
+            (PlayerEvent::Ended, (900.0, true)),
+            (PlayerEvent::Failed, (40.0, false)),
+        ] {
+            let mut said = Vec::new();
+            for offline in [false, true] {
+                let user = abs.new_user().await;
+                let Phone {
+                    mut app,
+                    player,
+                    events,
+                } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+                app.play_on_phone().await;
+                clock.advance(REPORT_EVERY);
+                progress_becomes(&abs, &user, &episode, (30.0, false)).await;
+                clock.advance(Duration::from_secs(10));
+                let ends = ends_sent(&log).await;
+
+                down.store(offline, Ordering::SeqCst);
+                events.send(event).unwrap();
+                eventually("Local playback ended", || app.local_status().is_none()).await;
+                assert_eq!(player.media(), None, "{event:?}");
+                if offline {
+                    assert_eq!(ends_sent(&log).await, ends + 1, "{event:?}");
+                    down.store(false, Ordering::SeqCst);
+                    clock.advance(REPORT_EVERY);
+                }
+                progress_becomes(&abs, &user, &episode, expected).await;
+                assert_eq!(
+                    ends_sent(&log).await,
+                    ends + if offline { 2 } else { 1 },
+                    "{event:?}"
+                );
+                app.show_local_halted().await;
+                said.push(app.screen().clone());
+            }
+            assert_eq!(said[0], said[1], "{event:?}");
+        }
+    });
+}
+
+/// Back from where the Bridge was gone, the person plays the Item again before the end was
+/// tried again, or just as the timer tries it: it goes out first, once, so the start reads the
+/// position it stopped at.
+#[test]
+fn an_end_waiting_for_the_bridge_lands_before_the_next_start_reads_progress() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let (front, log, down) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let episode = abs.seeded().episode(1);
+        for due in [false, true] {
+            let user = abs.new_user().await;
+            let Phone {
+                mut app, player, ..
+            } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+            stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+            let ends = ends_sent(&log).await;
+
+            down.store(false, Ordering::SeqCst);
+            if due {
+                clock.advance(REPORT_EVERY);
+            }
+            app.play_on_phone().await;
+
+            assert_eq!(app.screen(), &Screen::NowPlaying { notice: None }, "{due}");
+            assert_eq!(
+                player.media().map(|media| media.start_at),
+                Some(30.0),
+                "{due}"
+            );
+            assert_eq!(
+                abs.item_progress(&user, &episode).await,
+                Some((30.0, false)),
+                "{due}"
+            );
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+            // Nothing left of it: the new Local playback reports on.
+            clock.advance(REPORT_EVERY);
+            progress_becomes(&abs, &user, &episode, (60.0, false)).await;
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+        }
+    });
+}
+
+/// Back from where the Bridge was gone, the person marks the Item Finished before the end was
+/// tried again, or just as the timer tries it: the end goes out first, once, and never again
+/// over the mark.
+#[test]
+fn an_end_waiting_for_the_bridge_lands_before_a_mark() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let (front, log, down) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let episode = abs.seeded().episode(1);
+        for due in [false, true] {
+            let user = abs.new_user().await;
+            let Phone {
+                mut app, player, ..
+            } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+            stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+            let ends = ends_sent(&log).await;
+
+            down.store(false, Ordering::SeqCst);
+            if due {
+                clock.advance(REPORT_EVERY);
+            }
+            app.mark_finished(true).await;
+
+            assert_eq!(app.screen().notice(), None, "{due}");
+            assert_eq!(
+                abs.item_progress(&user, &episode).await,
+                Some((30.0, true)),
+                "{due}"
+            );
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+            clock.advance(REPORT_EVERY * 3);
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+            assert_eq!(
+                abs.item_progress(&user, &episode).await,
+                Some((30.0, true)),
+                "{due}"
+            );
+        }
+    });
+}
+
+/// As [`an_end_waiting_for_the_bridge_lands_before_a_mark`], playing the Item on a Group: the
+/// Group starts where the phone stopped, and the end never lands while it plays.
+#[test]
+fn an_end_waiting_for_the_bridge_lands_before_a_group_starts() {
+    let (household, _) = Household::with_manual_clock();
+    let kitchen = household.add_player("Kitchen");
+    let (bridge, abs) = bridge_with_household(&household);
+    let (front, log, down) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let episode = abs.seeded().episode(1);
+        for due in [false, true] {
+            let user = abs.new_user().await;
+            let Phone {
+                mut app, player, ..
+            } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+            stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+            let ends = ends_sent(&log).await;
+
+            down.store(false, Ordering::SeqCst);
+            if due {
+                clock.advance(REPORT_EVERY);
+            }
+            app.open_play_on().await;
+            app.play_on(kitchen.uuid()).await;
+
+            assert_eq!(
+                app.screen().notice(),
+                Some(&Notice::PlayingOn("Kitchen".to_owned())),
+                "{due}"
+            );
+            assert_eq!(
+                household.position(&kitchen),
+                Duration::from_secs(30),
+                "{due}"
+            );
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+            clock.advance(REPORT_EVERY * 3);
+            assert_eq!(ends_sent(&log).await, ends + 1, "{due}");
+            assert_eq!(
+                abs.item_progress(&user, &episode).await,
+                Some((30.0, false)),
+                "{due}"
+            );
+            assert_eq!(household.transport_state(&kitchen), "PLAYING", "{due}");
+        }
+    });
+}
+
+/// The player fails at 40 with the Bridge there, and the end's Progress write hangs at the
+/// Library Server on its first attempt; the App is back on the Item screen. Release the hold
+/// with [`release_after_quiet`].
+async fn failed_at_40_with_its_end_held(
+    front: &str,
+    home: &str,
+    library_log: &ProxyLog,
+    stall: &AtomicBool,
+    user: &AbsUser,
+    clock: &ManualClock,
+    abs: &Audiobookshelf,
+) -> Phone {
+    let episode = abs.seeded().episode(1);
+    let mut phone = on_episode_of(front, home, user, clock, abs, 1).await;
+    phone.app.play_on_phone().await;
+    clock.advance(REPORT_EVERY);
+    progress_becomes(abs, user, &episode, (30.0, false)).await;
+    clock.advance(Duration::from_secs(10));
+    let writes = requests(library_log, "PATCH /api/me/progress/");
+    stall.store(true, Ordering::SeqCst);
+    phone.events.send(PlayerEvent::Failed).unwrap();
+    eventually(
+        "the end's Progress write reached the Library Server",
+        || requests(library_log, "PATCH /api/me/progress/") == writes + 1,
+    )
+    .await;
+    phone.app.go_back();
+    phone
+}
+
+/// The player fails with the Bridge there, and the person marks the Item Finished while the
+/// end's Progress write still hangs on its first attempt: the end lands first, once, and
+/// never over the mark.
+#[test]
+fn an_end_on_its_first_attempt_lands_before_a_mark() {
+    let abs = Audiobookshelf::shared();
+    let (home, library_log, stall) = progress_stalling_proxy(&abs);
+    let bridge = TestBridge::start(&named_library_server_toml(&home, "Home"));
+    let (front, log, _) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone { mut app, .. } = failed_at_40_with_its_end_held(
+            &front,
+            &home,
+            &library_log,
+            &stall,
+            &user,
+            &clock,
+            &abs,
+        )
+        .await;
+
+        let held = requests(&library_log, "PATCH /api/me/progress/");
+        tokio::join!(app.mark_finished(true), async {
+            tokio::time::sleep(QUIET).await;
+            assert_eq!(
+                requests(&library_log, "PATCH /api/me/progress/"),
+                held,
+                "the mark waited for the end"
+            );
+            stall.store(false, Ordering::SeqCst);
+        });
+
+        assert_eq!(app.screen().notice(), None);
+        assert_eq!(abs.item_progress(&user, &episode).await, Some((40.0, true)));
+        clock.advance(REPORT_EVERY * 3);
+        assert_eq!(ends_sent(&log).await, 1);
+        assert_eq!(abs.item_progress(&user, &episode).await, Some((40.0, true)));
+    });
+}
+
+/// As [`an_end_on_its_first_attempt_lands_before_a_mark`], playing the Item on a Group: the
+/// Group starts where the phone failed, and the end never lands while it plays.
+#[test]
+fn an_end_on_its_first_attempt_lands_before_a_group_starts() {
+    let (household, _) = Household::with_manual_clock();
+    let kitchen = household.add_player("Kitchen");
+    let abs = Audiobookshelf::shared();
+    let (home, library_log, stall) = progress_stalling_proxy(&abs);
+    let bridge = TestBridge::start(&home_with_sonos_toml(&home, household.ssdp()));
+    let (front, log, _) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone { mut app, .. } = failed_at_40_with_its_end_held(
+            &front,
+            &home,
+            &library_log,
+            &stall,
+            &user,
+            &clock,
+            &abs,
+        )
+        .await;
+
+        app.open_play_on().await;
+        tokio::join!(app.play_on(kitchen.uuid()), release_after_quiet(&stall));
+
+        assert_eq!(
+            app.screen().notice(),
+            Some(&Notice::PlayingOn("Kitchen".to_owned()))
+        );
+        assert_eq!(household.position(&kitchen), Duration::from_secs(40));
+        clock.advance(REPORT_EVERY * 3);
+        assert_eq!(ends_sent(&log).await, 1);
+        assert_eq!(
+            abs.item_progress(&user, &episode).await,
+            Some((40.0, false))
+        );
+        assert_eq!(household.transport_state(&kitchen), "PLAYING");
+    });
+}
+
+/// The end still can't reach the Bridge though the rest does: marking the Item, or playing it
+/// on a Group, says the Bridge can't be reached and does nothing, so the end can't land over
+/// it later. The end keeps waiting; once it lands, both work.
+#[test]
+fn a_mark_or_group_start_waits_for_an_end_that_cant_reach_the_bridge() {
+    let (household, _) = Household::with_manual_clock();
+    let kitchen = household.add_player("Kitchen");
+    let (bridge, abs) = bridge_with_household(&household);
+    let (front, log, down, ends_down) = bridge_dropping_ends(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone {
+            mut app, player, ..
+        } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+        stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+        let ends = ends_sent(&log).await;
+        ends_down.store(true, Ordering::SeqCst);
+        down.store(false, Ordering::SeqCst);
+
+        app.mark_finished(true).await;
+        assert_eq!(
+            app.screen().notice(),
+            Some(&Notice::Api(ApiError::BridgeUnreachable))
+        );
+        app.open_play_on().await;
+        app.play_on(kitchen.uuid()).await;
+        assert!(
+            matches!(app.screen(), Screen::PlayOn { .. }),
+            "{:?}",
+            app.screen()
+        );
+        assert_eq!(
+            app.screen().notice(),
+            Some(&Notice::Api(ApiError::BridgeUnreachable))
+        );
+        assert_eq!(household.uri(&kitchen), None);
+        assert_eq!(ends_sent(&log).await, ends + 2);
+        assert_eq!(
+            abs.item_progress(&user, &episode).await,
+            Some((60.0, false))
+        );
+
+        // Still waiting: it lands on the timer, then the Group starts where it stopped.
+        ends_down.store(false, Ordering::SeqCst);
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &episode, (30.0, false)).await;
+        assert_eq!(ends_sent(&log).await, ends + 3);
+        app.play_on(kitchen.uuid()).await;
+        assert_eq!(household.position(&kitchen), Duration::from_secs(30));
+        assert_eq!(ends_sent(&log).await, ends + 3);
+    });
+}
+
+/// Between the App and `bridge`: drops every call while the first flag is set, and only Local
+/// ends while the second is.
+fn bridge_dropping_ends(
+    bridge: &TestBridge,
+) -> (String, ProxyLog, Arc<AtomicBool>, Arc<AtomicBool>) {
+    let down = Arc::new(AtomicBool::new(false));
+    let ends_down = Arc::new(AtomicBool::new(false));
+    let (all, ends_only) = (Arc::clone(&down), Arc::clone(&ends_down));
+    let bridge_address = bridge.url().strip_prefix("http://").unwrap();
+    let (front, log) = proxy_answering(bridge_address, move |_, request| {
+        let end = request.starts_with(b"POST /api/local/end ");
+        (all.load(Ordering::SeqCst) || end && ends_only.load(Ordering::SeqCst))
+            .then_some(b"".as_slice())
+    });
+    (front, log, down, ends_down)
+}
+
+/// Asserts the Item screen shows the Bridge out of reach, and nothing plays on the phone.
+fn refused_for_the_bridge(app: &App, player: &FakePlayer) {
+    assert!(
+        matches!(
+            app.screen(),
+            Screen::Item {
+                notice: Some(Notice::Api(ApiError::BridgeUnreachable)),
+                ..
+            }
+        ),
+        "{:?}",
+        app.screen()
+    );
+    assert_eq!(player.media(), None);
+    assert_eq!(app.local_status(), None);
+}
+
+/// "Play on this phone" while the end of its Item's Local playback reaches every call but the
+/// end: nothing starts, as the start would replace the Local session the end is for; the end
+/// keeps waiting, lands on the timer, and the next play goes on from where it stopped.
+#[test]
+fn play_on_this_phone_waits_for_an_end_that_cant_reach_the_bridge() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let (front, log, down, ends_down) = bridge_dropping_ends(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone {
+            mut app, player, ..
+        } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+        stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+        let ends = ends_sent(&log).await;
+        let starts = requests(&log, "POST /api/local/start ");
+        ends_down.store(true, Ordering::SeqCst);
+        down.store(false, Ordering::SeqCst);
+
+        app.play_on_phone().await;
+        refused_for_the_bridge(&app, &player);
+        assert_eq!(ends_sent(&log).await, ends + 1);
+        assert_eq!(requests(&log, "POST /api/local/start "), starts);
+        assert_eq!(
+            abs.item_progress(&user, &episode).await,
+            Some((60.0, false))
+        );
+
+        ends_down.store(false, Ordering::SeqCst);
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &episode, (30.0, false)).await;
+        assert_eq!(ends_sent(&log).await, ends + 2);
+        app.play_on_phone().await;
+        assert!(
+            matches!(app.screen(), Screen::NowPlaying { notice: None }),
+            "{:?}",
+            app.screen()
+        );
+        assert_eq!(player.media().map(|media| media.start_at), Some(30.0));
+        assert_eq!(ends_sent(&log).await, ends + 2);
+    });
+}
+
+/// "Play on this phone" on another Item while one plays, and only its end can't reach the
+/// Bridge: the one playing stops, but the other doesn't start, as it would replace the Local
+/// session the end is for; the end lands on the timer, then the other Item plays.
+#[test]
+fn play_on_this_phone_of_another_item_waits_for_the_end_of_the_one_playing() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let (front, log, down, ends_down) = bridge_dropping_ends(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let (first, other) = (abs.seeded().episode(1), abs.seeded().episode(2));
+        let Phone {
+            mut app, player, ..
+        } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+        app.play_on_phone().await;
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &first, (30.0, false)).await;
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &first, (60.0, false)).await;
+        // Back to 30, playing, while nothing reaches the Bridge.
+        down.store(true, Ordering::SeqCst);
+        app.skip_local(LocalSkip::Back15).await;
+        app.skip_local(LocalSkip::Back15).await;
+        let ends = ends_sent(&log).await;
+        let starts = requests(&log, "POST /api/local/start ");
+        ends_down.store(true, Ordering::SeqCst);
+        down.store(false, Ordering::SeqCst);
+
+        open_episode(&mut app, &abs, 2).await;
+        app.play_on_phone().await;
+        refused_for_the_bridge(&app, &player);
+        assert_eq!(ends_sent(&log).await, ends + 1);
+        assert_eq!(requests(&log, "POST /api/local/start "), starts);
+        assert_eq!(abs.item_progress(&user, &first).await, Some((60.0, false)));
+        assert_eq!(abs.item_progress(&user, &other).await, None);
+
+        ends_down.store(false, Ordering::SeqCst);
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &first, (30.0, false)).await;
+        assert_eq!(ends_sent(&log).await, ends + 2);
+        app.play_on_phone().await;
+        assert!(
+            matches!(app.screen(), Screen::NowPlaying { notice: None }),
+            "{:?}",
+            app.screen()
+        );
+        assert_eq!(app.local_status().map(|status| status.item), Some(other));
+        assert_eq!(player.media().map(|media| media.start_at), Some(0.0));
+        assert_eq!(ends_sent(&log).await, ends + 2);
+    });
+}
+
+/// The session token `request` goes out with.
+fn bearer(request: &[u8]) -> String {
+    String::from_utf8_lossy(request)
+        .lines()
+        .find_map(|line| {
+            line.to_ascii_lowercase()
+                .starts_with("authorization:")
+                .then(|| line["authorization:".len()..].trim().to_owned())
+        })
+        .unwrap_or_default()
+}
+
+/// The person's end waits for the Bridge while a save ends a session `log_in` replaced: one
+/// due while that takes the replaced session's token waits, then goes out with the selected
+/// session's, which stays logged in.
+#[test]
+fn an_end_due_while_a_replaced_session_ends_goes_out_as_the_selected_session() {
+    let (bridge, abs, _) = bridge_with_abs();
+    let down = Arc::new(AtomicBool::new(false));
+    let sent_as = Arc::new(Mutex::new(Vec::new()));
+    let (dropped, noted) = (Arc::clone(&down), Arc::clone(&sent_as));
+    let bridge_address = bridge.url().strip_prefix("http://").unwrap();
+    // Between the App and the Bridge: ending a session takes a second; notes the token of
+    // every Local end, and drops Local reports and ends while `down`.
+    let (front, log) = proxy_answering(bridge_address, move |_, request| {
+        if request.starts_with(b"POST /api/logout ") {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        let end = request.starts_with(b"POST /api/local/end ");
+        if end {
+            noted.lock().unwrap().push(bearer(request));
+        }
+        let local = end || request.starts_with(b"POST /api/local/report ");
+        (local && dropped.load(Ordering::SeqCst)).then_some(b"".as_slice())
+    });
+    let device = Device::new();
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone {
+            mut app, player, ..
+        } = device.launch_playing(&clock).await;
+        app.submit_bridge_url(&front).await;
+        app.log_in(abs.base_url(), ApiKey::new(&user.api_key.key))
+            .await;
+        let replaced = session(&app);
+        device.fail_saves.store(true, Ordering::SeqCst);
+        log_in_elsewhere(&mut app, abs.base_url(), &user).await;
+        device.fail_saves.store(false, Ordering::SeqCst);
+        let current = session(&app);
+        open_episode(&mut app, &abs, 1).await;
+        stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+        let ends = ends_sent(&log).await;
+
+        tokio::join!(app.set_language(LanguageChoice::German), async {
+            eventually("the replaced session is being ended", || {
+                requests(&log, "POST /api/logout ") == 1
+            })
+            .await;
+            // Sent once more before, still in vain.
+            assert_eq!(requests(&log, "POST /api/local/end "), ends + 1);
+            down.store(false, Ordering::SeqCst);
+            clock.advance(REPORT_EVERY);
+            assert_eq!(ends_sent(&log).await, ends + 1);
+        });
+
+        // Once the selected session's token is back, without waiting for the timer.
+        progress_becomes(&abs, &user, &episode, (30.0, false)).await;
+        assert_eq!(ends_sent(&log).await, ends + 2);
+        let current_token = current.token.expose().to_owned();
+        assert!(
+            sent_as
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|token| *token == format!("Bearer {current_token}")),
+            "an end went out as another session"
+        );
+        assert_eq!(session(&app).token.expose(), current_token);
+        assert_eq!(bridge.api().current_user(&current).await, current.user);
+        assert_eq!(
+            bridge.api().current_user_error(&replaced).await.1,
+            ApiError::SessionInvalid
+        );
+        assert!(!app.local_halted());
+    });
+}
+
+/// The Bridge takes the end, but its answer is lost on the way back: tried again, the Bridge
+/// finds that Local session ended and writes nothing more; the App takes it as done.
+#[test]
+fn an_end_whose_answer_was_lost_is_done_once_and_quietly() {
+    let (bridge, abs, abs_url, abs_log) = bridge_behind_logging_proxy();
+    let lose = Arc::new(AtomicBool::new(false));
+    let lost = Arc::clone(&lose);
+    let bridge_address = bridge.url().strip_prefix("http://").unwrap();
+    let target = bridge_address.to_owned();
+    // Between the App and the Bridge: passes an end on, and drops its answer once if `lose`.
+    let (front, log) = proxy_answering(bridge_address, move |_, request| {
+        (request.starts_with(b"POST /api/local/end ") && lost.swap(false, Ordering::SeqCst)).then(
+            || {
+                forward(&target, request);
+                b"".as_slice()
+            },
+        )
+    });
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone {
+            mut app, player, ..
+        } = on_episode_of(&front, &abs_url, &user, &clock, &abs, 1).await;
+        app.play_on_phone().await;
+        clock.advance(REPORT_EVERY);
+        progress_becomes(&abs, &user, &episode, (30.0, false)).await;
+        clock.advance(Duration::from_secs(10));
+
+        lose.store(true, Ordering::SeqCst);
+        app.stop_local().await;
+        assert_eq!(
+            abs.item_progress(&user, &episode).await,
+            Some((40.0, false))
+        );
+        let writes = progress_writes(&abs_log).await;
+
+        clock.advance(REPORT_EVERY);
+        assert_eq!(ends_sent(&log).await, 2);
+        clock.advance(REPORT_EVERY * 2);
+        assert_eq!(ends_sent(&log).await, 2);
+        assert_eq!(progress_writes(&abs_log).await, writes);
+        assert_eq!(
+            abs.item_progress(&user, &episode).await,
+            Some((40.0, false))
+        );
+        assert!(!app.local_halted());
+
+        app.play_on_phone().await;
+        assert_eq!(app.screen(), &Screen::NowPlaying { notice: None });
+        assert_eq!(player.media().map(|media| media.start_at), Some(40.0));
+    });
+}
+
+/// An end that couldn't reach the Bridge belongs to its session: logging out, logging in as
+/// someone else on the same Library Server, or switching to another one, also while it is
+/// being tried again, waits for that try, sends it once more as that session, and drops it if
+/// that fails too; never sent as the session after.
+#[test]
+fn leaving_the_session_drops_an_end_waiting_for_the_bridge() {
+    let (bridge, abs, second) = bridge_with_two_library_servers();
+    let down = Arc::new(AtomicBool::new(false));
+    let hold = Arc::new(AtomicBool::new(false));
+    let sent_as = Arc::new(Mutex::new(Vec::new()));
+    let (dropped, held, noted) = (Arc::clone(&down), Arc::clone(&hold), Arc::clone(&sent_as));
+    let bridge_address = bridge.url().strip_prefix("http://").unwrap();
+    // Between the App and the Bridge: notes the token of every Local end and holds it while
+    // `hold`; drops Local playback's reports and ends while `down`.
+    let (front, log) = proxy_answering(bridge_address, move |_, request| {
+        let end = request.starts_with(b"POST /api/local/end ");
+        if end {
+            noted.lock().unwrap().push(bearer(request));
+            while held.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        let local = end || request.starts_with(b"POST /api/local/report ");
+        (local && dropped.load(Ordering::SeqCst)).then_some(b"".as_slice())
+    });
+    let clock = ManualClock::new();
+    run(async || {
+        let episode = abs.seeded().episode(1);
+        for (change, in_flight) in ["log out", "log in as another", "switch"]
+            .into_iter()
+            .flat_map(|change| [(change, false), (change, true)])
+        {
+            let (user, other) = (abs.new_user().await, abs.new_user().await);
+            let Phone {
+                mut app, player, ..
+            } = on_episode_through(&front, &user, &clock, &abs, 1).await;
+            if change == "switch" {
+                log_in_elsewhere(&mut app, &second, &other).await;
+                app.open_settings();
+                app.switch_to(abs.base_url()).await;
+                open_episode(&mut app, &abs, 1).await;
+            }
+            stopped_back_at_30_while_down(&mut app, &player, &clock, &abs, &user, &down).await;
+            let token = format!("Bearer {}", session(&app).token.expose());
+            let ends = ends_sent(&log).await;
+            sent_as.lock().unwrap().clear();
+
+            let leave = async {
+                match change {
+                    "log out" => {
+                        app.open_settings();
+                        app.log_out().await;
+                        app.log_in(abs.base_url(), ApiKey::new(&other.api_key.key))
+                            .await;
+                    }
+                    "log in as another" => {
+                        log_in_elsewhere(&mut app, abs.base_url(), &other).await;
+                    }
+                    _ => {
+                        app.open_settings();
+                        app.switch_to(&second).await;
+                    }
+                }
+            };
+            if in_flight {
+                hold.store(true, Ordering::SeqCst);
+                clock.advance(REPORT_EVERY);
+                eventually("a retry on its way", || {
+                    requests(&log, "POST /api/local/end ") == ends + 1
+                })
+                .await;
+                tokio::join!(leave, async {
+                    // Nothing more goes out while it is on its way.
+                    assert_eq!(ends_sent(&log).await, ends + 1, "{change}");
+                    hold.store(false, Ordering::SeqCst);
+                });
+            } else {
+                leave.await;
+            }
+            assert_on_home(&app);
+            let sent = ends + 1 + usize::from(in_flight);
+            assert_eq!(ends_sent(&log).await, sent, "{change} {in_flight}");
+
+            down.store(false, Ordering::SeqCst);
+            clock.advance(REPORT_EVERY * 3);
+            assert_eq!(ends_sent(&log).await, sent, "{change} {in_flight}");
+            assert_eq!(
+                *sent_as.lock().unwrap(),
+                vec![token; sent - ends],
+                "{change} {in_flight}"
+            );
+            assert_eq!(
+                abs.item_progress(&user, &episode).await,
+                Some((60.0, false)),
+                "{change} {in_flight}"
+            );
+            assert_eq!(
+                abs.item_progress(&other, &episode).await,
+                None,
+                "{change} {in_flight}"
+            );
+        }
+    });
+}
+
+/// Only an end that couldn't reach the Bridge is tried again: one the Library Server failed,
+/// or one finding its Local session gone, is said and done.
+#[test]
+fn an_end_the_bridge_answered_is_not_sent_again() {
+    let (bridge, abs, abs_url, failing) = bridge_behind_proxy();
+    let bridge_address = bridge.url().strip_prefix("http://").unwrap();
+    // Between the App and the Bridge, to see what the App sends.
+    let (front, log) = proxy(bridge_address, |_, _| false);
+    let clock = ManualClock::new();
+    run(async || {
+        let episode = abs.seeded().episode(1);
+        for error in [ApiError::LibraryServerUnreachable, ApiError::NoLocalSession] {
+            let user = abs.new_user().await;
+            let Phone { mut app, .. } =
+                on_episode_of(&front, &abs_url, &user, &clock, &abs, 1).await;
+            app.play_on_phone().await;
+            clock.advance(Duration::from_secs(10));
+            match error {
+                ApiError::LibraryServerUnreachable => {
+                    *failing.lock().unwrap() = Some("PATCH /api/me/progress/");
+                }
+                _ => {
+                    bridge
+                        .api()
+                        .start_local(&session(&app), &abs.seeded().episode(0))
+                        .await;
+                }
+            }
+            let ends = ends_sent(&log).await;
+            app.stop_local().await;
+            *failing.lock().unwrap() = None;
+            assert!(
+                matches!(
+                    app.screen(),
+                    Screen::Item { notice: Some(Notice::Api(shown)), .. } if *shown == error
+                ),
+                "{:?}",
+                app.screen()
+            );
+
+            clock.advance(REPORT_EVERY * 3);
+            assert_eq!(ends_sent(&log).await, ends + 1, "{error:?}");
+            assert_eq!(abs.item_progress(&user, &episode).await, None, "{error:?}");
+            assert!(!app.local_halted(), "{error:?}");
+        }
+    });
+}
+
 /// A position waiting for the Bridge is only ever sent for the Local playback it was taken
-/// in: Stop forgets it (its end, failing too, says so), and so does playing another Item.
+/// in: playing another Item forgets it.
 #[test]
 fn a_position_waiting_for_the_bridge_ends_with_its_local_playback() {
     let (bridge, abs, _) = bridge_with_abs();
@@ -5544,29 +6424,6 @@ fn a_position_waiting_for_the_bridge_ends_with_its_local_playback() {
         let user = abs.new_user().await;
         let (episode, next) = (abs.seeded().episode(1), abs.seeded().episode(0));
         let Phone { mut app, .. } = on_episode_through(&front, &user, &clock, &abs, 1).await;
-
-        // Stopped while the Bridge is gone.
-        app.play_on_phone().await;
-        clock.advance(Duration::from_secs(10));
-        down.store(true, Ordering::SeqCst);
-        app.toggle_local().await;
-        let tried = reports_sent(&log).await;
-        app.stop_local().await;
-        assert!(
-            matches!(
-                app.screen(),
-                Screen::Item {
-                    notice: Some(Notice::Api(ApiError::BridgeUnreachable)),
-                    ..
-                }
-            ),
-            "{:?}",
-            app.screen()
-        );
-        down.store(false, Ordering::SeqCst);
-        clock.advance(REPORT_EVERY * 2);
-        assert_eq!(reports_sent(&log).await, tried);
-        assert_eq!(abs.item_progress(&user, &episode).await, None);
 
         // Another Item played after a pause the Bridge didn't get: the pause's own retry,
         // due before the new Item's first report, never goes out.

@@ -24,6 +24,22 @@
 //! is gone on the Bridge (`api_key_rejected`, `session_invalid`, `no_local_session`) stops
 //! playback here too; so does a player that can't play the stream. Why it stopped is kept
 //! ([`LocalPlayback::take_halted`]) for the App to tell the person.
+//!
+//! The end (Stop, the end of the Item, a player failure) stops the player at once. If it
+//! couldn't reach the Bridge, it is kept, in memory only, and sent again every
+//! [`REPORT_EVERY`], before the next start ([`LocalPlayback::stop`]), and before the App marks
+//! its Item or plays it on a Group ([`LocalPlayback::land_end`]), until the Bridge
+//! answers it: it wins over every report before it, whichever way the position moved. One end
+//! at most waits, that of the Local session started last; another start, leaving the session
+//! ([`LocalPlayback::forget`], which also waits until any end already handed to the sender
+//! is answered) or the App going away drop it. A retry finding its Local
+//! session already ended (`no_local_session`: the end before it landed, only its answer was
+//! lost) counts as done. Any answer other than `bridge_unreachable` settles it.
+//!
+//! Calls go out with the process-wide Bridge address and session token. The App leaves a
+//! session only after [`LocalPlayback::stop`] and [`LocalPlayback::forget`], so nothing of its
+//! Local playback goes out as the next one; while it ends a replaced session with that one's
+//! token, it holds calls back ([`LocalPlayback::hold_calls`]).
 
 use std::collections::VecDeque;
 use std::fmt::{self, Debug};
@@ -33,7 +49,7 @@ use std::time::{Duration, Instant};
 use api::{ApiError, ItemId};
 use clock::Clock;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, mpsc, oneshot};
 
 /// How often the App reports its position while playing.
 pub const REPORT_EVERY: Duration = Duration::from_secs(30);
@@ -237,6 +253,8 @@ impl Halted {
 pub struct LocalPlayback {
     commands: mpsc::UnboundedSender<Command>,
     shared: Arc<Shared>,
+    /// Held by the sender task for each call, and by [`LocalPlayback::hold_calls`].
+    calls: Arc<AsyncMutex<()>>,
 }
 
 #[derive(Debug)]
@@ -274,7 +292,7 @@ impl Debug for Now {
 
 /// A step asked of the task, with where it says it's done: once it acted on the player, not
 /// once the Bridge answered; a stop once the Bridge answered its end, or, with nothing
-/// playing, every call still on its way.
+/// playing, every call still on its way; a forget once every call before it is answered.
 #[derive(Debug)]
 enum Command {
     Start(Box<Now>, oneshot::Sender<()>),
@@ -283,9 +301,13 @@ enum Command {
     /// Answers whether something was loaded to take it.
     Speed(Speed, oneshot::Sender<bool>),
     Stop(oneshot::Sender<Result<(), ApiError>>),
+    /// As [`Command::Stop`] with nothing playing, for the end of this Item only.
+    Land(ItemId, oneshot::Sender<Result<(), ApiError>>),
+    Forget(oneshot::Sender<()>),
 }
 
 /// A position to tell the Bridge, in the Local session whose stream's path is `stream`.
+#[derive(Clone)]
 struct Report {
     stream: String,
     position: f64,
@@ -306,20 +328,26 @@ impl Debug for Report {
 enum Outgoing {
     /// Reports where it is; the number is the task's count of reports so far.
     Report(Report, u64),
-    /// Ends the Local session there; the answer goes to whoever waits for it, if anyone, else
-    /// back to the task.
+    /// Ends the Local session there; the answer goes back to the task, with whoever waits for
+    /// it, if anyone.
     End(Report, Option<oneshot::Sender<Result<(), ApiError>>>),
     /// Nothing to tell: answers, through the task, once every call before it is answered
     /// (a report still queued then is dropped instead, as any is with a call after it).
     Settle(oneshot::Sender<Result<(), ApiError>>),
+    /// Answers straight from the sender task once every call before it is answered; the task
+    /// dropped its end before, so nothing is sent again.
+    Drain(oneshot::Sender<()>),
 }
 
 /// The Bridge's answer to a call, back to the task. A report's (with its number) or an end's
 /// names the Local session by its stream's path, which its `Debug` output leaves out.
 enum Answer {
     Reported(Report, u64, Result<(), ApiError>),
-    /// An end nobody waited for that failed.
-    EndFailed(String, ApiError),
+    Ended(
+        String,
+        Result<(), ApiError>,
+        Option<oneshot::Sender<Result<(), ApiError>>>,
+    ),
     /// Every call before a [`Outgoing::Settle`] is answered or dropped.
     Settled(oneshot::Sender<Result<(), ApiError>>),
 }
@@ -328,10 +356,22 @@ impl Debug for Answer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Reported(_, _, reported) => f.debug_tuple("Reported").field(reported).finish(),
-            Self::EndFailed(_, error) => f.debug_tuple("EndFailed").field(error).finish(),
+            Self::Ended(_, ended, _) => f.debug_tuple("Ended").field(ended).finish(),
             Self::Settled(_) => f.write_str("Settled"),
         }
     }
+}
+
+/// The end of the Local session started last, until the Bridge answered it other than
+/// `bridge_unreachable`.
+struct Ending {
+    /// The Item it played.
+    item: ItemId,
+    report: Report,
+    /// Whether an attempt couldn't reach the Bridge: a later one is a retry.
+    retried: bool,
+    /// Whether an attempt is on its way.
+    sending: bool,
 }
 
 impl LocalPlayback {
@@ -347,6 +387,7 @@ impl LocalPlayback {
         let (commands, received) = mpsc::unbounded_channel();
         let (outgoing, to_send) = mpsc::unbounded_channel();
         let (answers, answered) = mpsc::unbounded_channel();
+        let calls = Arc::new(AsyncMutex::new(()));
         let shared = Arc::new(Shared {
             player,
             now: Mutex::new(None),
@@ -359,11 +400,28 @@ impl LocalPlayback {
             next_report: None,
             reports: 0,
             unsent: None,
-            started: None,
+            ending: None,
+            settling: 0,
         };
         tokio::spawn(task.run(received, events, answered));
-        tokio::spawn(send_calls(to_send, answers, call_timeout));
-        Self { commands, shared }
+        tokio::spawn(send_calls(
+            to_send,
+            answers,
+            Arc::clone(&calls),
+            call_timeout,
+        ));
+        Self {
+            commands,
+            shared,
+            calls,
+        }
+    }
+
+    /// Holds back calls to the Bridge, once the one on its way is answered, until the guard is
+    /// dropped: for while calls would go out with another session's token. Those due meanwhile
+    /// wait, and go out after.
+    pub(crate) async fn hold_calls(&self) -> AsyncMutexGuard<'_, ()> {
+        self.calls.lock().await
     }
 
     /// What plays now, if anything.
@@ -457,11 +515,29 @@ impl LocalPlayback {
     /// Ends Local playback: stops the player, then ends the Local session on the Bridge with
     /// where it stopped as the last report, and answers how that went. A report being sent
     /// finishes first; one still queued isn't sent. With nothing playing, waits until every
-    /// call still on its way (an end at the end of the Item, say) is answered, and answers
-    /// `Ok`; [`LocalPlayback::take_halted`] then tells if that end failed. Either way answers
-    /// `Err(Internal)` should the task, or the one sending its calls, be gone.
+    /// call still on its way (an end at the end of the Item, say) is answered, then sends an
+    /// end that couldn't reach the Bridge again and answers how that went, else `Ok`;
+    /// [`LocalPlayback::take_halted`] then tells if an end nobody waited for failed. Either
+    /// way answers `Err(Internal)` should the task, or the one sending its calls, be gone.
     pub async fn stop(&self) -> Result<(), ApiError> {
         self.ask(Command::Stop).await?
+    }
+
+    /// Has the end of Item `item`'s Local playback, if one is on its way or waits for the
+    /// Bridge, land first, for an action about to write or read its Progress; answers how
+    /// that went, else `Ok` at once. One that still can't reach the Bridge keeps waiting, sent
+    /// again on the timer. Leaves anything playing, and any other Item's end, as they are.
+    pub async fn land_end(&self, item: &ItemId) -> Result<(), ApiError> {
+        self.ask(|answer| Command::Land(item.clone(), answer))
+            .await?
+    }
+
+    /// Drops an end still waiting for the Bridge, never to be sent: its session is left.
+    /// Call after [`LocalPlayback::stop`], which sends it one last time. Answers only once
+    /// every call already handed to the sender (a retry the timer queued meanwhile) is
+    /// answered, so none goes out after the session changes.
+    pub async fn forget(&self) {
+        let _ = self.ask(Command::Forget).await;
     }
 
     /// Asks `command` of the task, and waits until it says it's done.
@@ -530,9 +606,12 @@ struct Task {
     /// Paused, where the last report said, which couldn't reach the Bridge: sent again when
     /// the timer is due.
     unsent: Option<f64>,
-    /// The stream's path of the Local session started last, playing or not: answers about
-    /// any other are old news.
-    started: Option<String>,
+    /// The end of the Local session started last, until the Bridge answered it: sent again
+    /// when the timer is due, and on [`Command::Stop`] with nothing playing.
+    ending: Option<Ending>,
+    /// How many [`Command::Stop`]s with nothing playing wait for their settle: meanwhile the
+    /// timer leaves `ending` to them.
+    settling: usize,
 }
 
 impl Task {
@@ -572,7 +651,10 @@ impl Task {
                 // Whatever stopped before is old news now. Defensive: `App::play_on_phone`
                 // stops (or settles) and takes it first, so nothing is left here to drop.
                 lock(&self.shared.halted).take();
-                self.started = Some(now.stream.clone());
+                // The Bridge replaced its Local session: its end would find it gone.
+                if self.ending.take().is_some() {
+                    tracing::info!("a new start drops the end of the Local session before");
+                }
                 self.shared.player.load(&now.media);
                 self.shared.set(Some(*now));
                 self.schedule();
@@ -599,8 +681,27 @@ impl Task {
                     let position = self.shared.player.pause();
                     self.end_at(position, Some(answer));
                 } else {
+                    self.settling += 1;
                     self.send(Outgoing::Settle(answer));
                 }
+            }
+            Command::Land(item, answer) => {
+                if self
+                    .ending
+                    .as_ref()
+                    .is_some_and(|ending| ending.item == item)
+                {
+                    self.settling += 1;
+                    self.send(Outgoing::Settle(answer));
+                } else {
+                    let _ = answer.send(Ok(()));
+                }
+            }
+            Command::Forget(done) => {
+                if self.ending.take().is_some() {
+                    tracing::info!("the session is left: its Local session's end is dropped");
+                }
+                self.send(Outgoing::Drain(done));
             }
         }
     }
@@ -642,21 +743,25 @@ impl Task {
         }
     }
 
-    /// Takes the Bridge's answer to a call on the Local session that plays now (or, for an end,
-    /// was started last); one on another (sent before a new start) is old news.
+    /// Takes the Bridge's answer to a call: a report's on the Local session that plays now
+    /// (one on another, sent before a new start, is old news), an end's ([`Task::ended`]).
     fn answered(&mut self, answer: Answer) {
         let (report, number, reported) = match answer {
             Answer::Settled(answer) => {
-                let _ = answer.send(Ok(()));
+                // An end another stop sent after this settle: answer once it is answered too.
+                if self.ending.as_ref().is_some_and(|ending| ending.sending) {
+                    self.send(Outgoing::Settle(answer));
+                    return;
+                }
+                self.settling -= 1;
+                // Every call before is answered: one end waiting goes out once more.
+                if let Some(answer) = self.end_again(Some(answer)) {
+                    let _ = answer.send(Ok(()));
+                }
                 return;
             }
-            Answer::EndFailed(stream, error) => {
-                // The stream check is defensive, unreachable through the App:
-                // `App::play_on_phone` settles before it starts another, so no end answers
-                // after a later start.
-                if self.started.as_ref() == Some(&stream) {
-                    self.shared.halted(Halted::Api(error));
-                }
+            Answer::Ended(stream, ended, answer) => {
+                self.ended(&stream, ended, answer);
                 return;
             }
             Answer::Reported(report, number, reported) => (report, number, reported),
@@ -694,8 +799,60 @@ impl Task {
         }
     }
 
+    /// Takes the Bridge's answer to the end of the Local session whose stream's path is
+    /// `stream`, handing it to `answer` if given: keeps the end to send again if it couldn't
+    /// reach the Bridge, unless dropped meanwhile; else it's settled.
+    fn ended(
+        &mut self,
+        stream: &str,
+        ended: Result<(), ApiError>,
+        answer: Option<oneshot::Sender<Result<(), ApiError>>>,
+    ) {
+        let ending = self
+            .ending
+            .as_mut()
+            .filter(|ending| ending.report.stream == stream);
+        let ended = match (ending, ended) {
+            // Dropped meanwhile (another start, the session left): nothing to keep.
+            (None, ended) => ended,
+            (Some(ending), Err(ApiError::BridgeUnreachable)) => {
+                ending.sending = false;
+                let first = !std::mem::replace(&mut ending.retried, true);
+                self.schedule();
+                if answer.is_none() && first {
+                    self.shared.halted(Halted::Api(ApiError::BridgeUnreachable));
+                }
+                Err(ApiError::BridgeUnreachable)
+            }
+            (Some(ending), ended) => {
+                let ended = match ended {
+                    Err(ApiError::NoLocalSession) if ending.retried => {
+                        tracing::info!("the Local session had ended: an earlier end landed");
+                        Ok(())
+                    }
+                    ended => ended,
+                };
+                self.ending = None;
+                if ended.is_ok() {
+                    // Said while it waited; no longer true.
+                    let mut halted = lock(&self.shared.halted);
+                    if *halted == Some(Halted::Api(ApiError::BridgeUnreachable)) {
+                        *halted = None;
+                    }
+                } else if let (None, Err(error)) = (&answer, &ended) {
+                    self.shared.halted(Halted::Api(error.clone()));
+                }
+                ended
+            }
+        };
+        if let Some(answer) = answer {
+            let _ = answer.send(ended);
+        }
+    }
+
     /// The timer is due: reports where it plays, and goes on; paused, sends again the position
-    /// `unsent`, if still there.
+    /// `unsent`, if still there, or an end that couldn't reach the Bridge, unless a stop
+    /// settling sends it.
     fn due(&mut self) {
         if self.shared.playing() == Some(true) {
             self.schedule();
@@ -704,8 +861,25 @@ impl Task {
             self.next_report = None;
             if let Some(position) = self.unsent {
                 self.report(position);
+            } else if self.settling == 0 {
+                self.end_again(None);
             }
         }
+    }
+
+    /// Sends the end waiting for the Bridge again, its answer to `answer` if given, unless
+    /// none waits or it is on its way; then hands `answer` back.
+    fn end_again(
+        &mut self,
+        answer: Option<oneshot::Sender<Result<(), ApiError>>>,
+    ) -> Option<oneshot::Sender<Result<(), ApiError>>> {
+        let Some(ending) = self.ending.as_mut().filter(|ending| !ending.sending) else {
+            return answer;
+        };
+        ending.sending = true;
+        let report = ending.report.clone();
+        self.send(Outgoing::End(report, answer));
+        None
     }
 
     /// Reports on the timer again in [`REPORT_EVERY`].
@@ -765,13 +939,22 @@ impl Task {
     /// Ends Local playback at `position`: stops the player, and has its Local session end
     /// with that as the last report, its answer going to `answer` if given.
     fn end_at(&mut self, position: f64, answer: Option<oneshot::Sender<Result<(), ApiError>>>) {
-        let Some(report) = self.report_at(position) else {
+        let Some((report, item)) = self
+            .report_at(position)
+            .zip(self.shared.read(|now| now.item.clone()))
+        else {
             if let Some(answer) = answer {
                 let _ = answer.send(Ok(()));
             }
             return;
         };
         self.halt();
+        self.ending = Some(Ending {
+            item,
+            report: report.clone(),
+            retried: false,
+            sending: true,
+        });
         self.send(Outgoing::End(report, answer));
     }
 
@@ -806,6 +989,10 @@ impl Task {
                 let _ = answer.send(Err(ApiError::Internal));
             }
             Outgoing::End(_, None) => self.shared.halted(Halted::Api(ApiError::Internal)),
+            // Nothing can go out any more.
+            Outgoing::Drain(done) => {
+                let _ = done.send(());
+            }
         }
     }
 
@@ -820,11 +1007,12 @@ impl Task {
 }
 
 /// Sends the calls `outgoing` brings to the Bridge, one at a time, each within
-/// `call_timeout`, and hands the answers on: to `answers`, or to whoever waits for an end. A
-/// report still queued when anything comes after it isn't sent.
+/// `call_timeout` and holding `calls`, and hands the answers on: to `answers`, or to whoever
+/// waits for an end. A report still queued when anything comes after it isn't sent.
 async fn send_calls(
     mut outgoing: mpsc::UnboundedReceiver<Outgoing>,
     answers: mpsc::UnboundedSender<Answer>,
+    calls: Arc<AsyncMutex<()>>,
     call_timeout: Duration,
 ) {
     let mut queued = VecDeque::new();
@@ -845,50 +1033,226 @@ async fn send_calls(
             // Something newer comes after it.
             Outgoing::Report(..) if !queued.is_empty() => {}
             Outgoing::Report(report, number) => {
+                let _calls = calls.lock().await;
                 let call =
                     api::report_local(report.stream.clone(), report.position, report.duration);
-                let reported = send(call_timeout, "report", report.position, call).await;
+                let reported = send(call_timeout, "report", &report, call).await;
                 let _ = answers.send(Answer::Reported(report, number, reported));
             }
-            Outgoing::End(
-                Report {
-                    stream,
-                    position,
-                    duration,
-                },
-                answer,
-            ) => {
-                let call = api::end_local(stream.clone(), position, duration);
-                let ended = send(call_timeout, "end", position, call).await;
-                match (answer, ended) {
-                    (Some(answer), ended) => {
-                        let _ = answer.send(ended);
-                    }
-                    (None, Err(error)) => {
-                        let _ = answers.send(Answer::EndFailed(stream, error));
-                    }
-                    (None, Ok(())) => {}
-                }
+            Outgoing::End(report, answer) => {
+                let _calls = calls.lock().await;
+                let call = api::end_local(report.stream.clone(), report.position, report.duration);
+                let ended = send(call_timeout, "end", &report, call).await;
+                let _ = answers.send(Answer::Ended(report.stream, ended, answer));
             }
             // Through the task, so it took every answer before this one first.
             Outgoing::Settle(answer) => {
                 let _ = answers.send(Answer::Settled(answer));
             }
+            Outgoing::Drain(done) => {
+                let _ = done.send(());
+            }
         }
     }
 }
 
-/// Makes `call`, which tells the Bridge `position` (a `what`, for the log), within
+/// Makes `call`, which tells the Bridge `report` (a `what`, for the log), within
 /// `call_timeout`.
 async fn send(
     call_timeout: Duration,
     what: &'static str,
-    position: f64,
+    report: &Report,
     call: impl Future<Output = Result<(), ApiError>>,
 ) -> Result<(), ApiError> {
     let sent = crate::client::bridge_call(call_timeout, call).await;
     if let Err(error) = &sent {
-        tracing::warn!(%error, what, position, "Local playback's position not reported");
+        tracing::warn!(
+            %error,
+            what,
+            position = report.position,
+            "Local playback's position not reported"
+        );
     }
     sent
+}
+
+#[cfg(test)]
+mod tests {
+    use clock::ManualClock;
+
+    use super::*;
+
+    #[derive(Debug)]
+    struct NoPlayer;
+
+    impl LocalPlayer for NoPlayer {
+        fn load(&self, _: &Media) {}
+        fn play(&self) {}
+        fn pause(&self) -> f64 {
+            0.0
+        }
+        fn seek(&self, _: f64) {}
+        fn set_speed(&self, _: Speed) {}
+        fn unload(&self) {}
+        fn position(&self) -> f64 {
+            0.0
+        }
+    }
+
+    /// A task with nothing playing and an end waiting for the Bridge, and what it hands the
+    /// sender task.
+    fn with_an_end_waiting() -> (Task, mpsc::UnboundedReceiver<Outgoing>) {
+        let (outgoing, sent) = mpsc::unbounded_channel();
+        let task = Task {
+            shared: Arc::new(Shared {
+                player: Arc::new(NoPlayer),
+                now: Mutex::new(None),
+                halted: Mutex::new(None),
+            }),
+            clock: Arc::new(ManualClock::new()),
+            outgoing,
+            next_report: None,
+            reports: 0,
+            unsent: None,
+            ending: Some(Ending {
+                item: ItemId {
+                    library_item: "item".to_owned(),
+                    episode: None,
+                },
+                report: Report {
+                    stream: "/stream".to_owned(),
+                    position: 30.0,
+                    duration: None,
+                },
+                retried: true,
+                sending: false,
+            }),
+            settling: 0,
+        };
+        (task, sent)
+    }
+
+    fn settle(
+        sent: &mut mpsc::UnboundedReceiver<Outgoing>,
+    ) -> oneshot::Sender<Result<(), ApiError>> {
+        match sent.try_recv() {
+            Ok(Outgoing::Settle(answer)) => answer,
+            other => panic!("not a settle: {other:?}"),
+        }
+    }
+
+    fn end(sent: &mut mpsc::UnboundedReceiver<Outgoing>) -> oneshot::Sender<Result<(), ApiError>> {
+        match sent.try_recv() {
+            Ok(Outgoing::End(_, Some(answer))) => answer,
+            other => panic!("not an end with a waiter: {other:?}"),
+        }
+    }
+
+    /// The timer due between a stop's settle and its answer leaves the end to the stop: sent
+    /// once, and the stop answers only once the Bridge answered it.
+    #[test]
+    fn a_stop_answers_only_once_the_end_waiting_is_answered() {
+        let (mut task, mut sent) = with_an_end_waiting();
+        let (stop, mut stopped) = oneshot::channel();
+        task.command(Command::Stop(stop));
+        task.due();
+        let settled = settle(&mut sent);
+        assert!(
+            sent.try_recv().is_err(),
+            "an end before the settle is answered"
+        );
+
+        task.answered(Answer::Settled(settled));
+        let ended = end(&mut sent);
+        assert!(sent.try_recv().is_err());
+        assert!(stopped.try_recv().is_err(), "answered before the end was");
+
+        task.answered(Answer::Ended("/stream".to_owned(), Ok(()), Some(ended)));
+        assert_eq!(stopped.try_recv(), Ok(Ok(())));
+    }
+
+    /// A retry the timer queued after the stop's answer, before the forget, stays ahead of the
+    /// forget: the forget answers only once the sender drained it, and nothing is retried after.
+    #[tokio::test]
+    async fn forgetting_waits_for_a_retry_already_queued() {
+        let (mut task, mut sent) = with_an_end_waiting();
+        task.due();
+        let (forget, mut forgotten) = oneshot::channel();
+        task.command(Command::Forget(forget));
+        assert!(
+            forgotten.try_recv().is_err(),
+            "forgotten before the retry queued ahead was drained"
+        );
+        let (retry, drain) = (sent.try_recv().unwrap(), sent.try_recv().unwrap());
+        assert!(matches!(retry, Outgoing::End(_, None)), "{retry:?}");
+        assert!(matches!(drain, Outgoing::Drain(_)), "{drain:?}");
+        task.due();
+        assert!(sent.try_recv().is_err(), "retried after the forget");
+
+        // The sender, held back as during a call: the forget waits for the retry ahead of it.
+        let (to_sender, outgoing) = mpsc::unbounded_channel();
+        let (answers, mut answered) = mpsc::unbounded_channel();
+        let calls = Arc::new(AsyncMutex::new(()));
+        let held = calls.clone().lock_owned().await;
+        tokio::spawn(send_calls(
+            outgoing,
+            answers,
+            calls,
+            Duration::from_millis(100),
+        ));
+        to_sender.send(retry).unwrap();
+        to_sender.send(drain).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            forgotten.try_recv().is_err(),
+            "forgotten while the retry is held"
+        );
+        assert!(answered.try_recv().is_err());
+        drop(held);
+        forgotten.await.unwrap();
+        assert!(
+            matches!(answered.try_recv(), Ok(Answer::Ended(..))),
+            "the retry wasn't answered before the forget"
+        );
+    }
+
+    /// A second stop settling behind the end the first one sent answers only after that end,
+    /// then sends it once more should it not have reached the Bridge.
+    #[test]
+    fn a_second_stop_waits_for_the_end_the_first_one_sent() {
+        let (mut task, mut sent) = with_an_end_waiting();
+        let (first, mut first_stopped) = oneshot::channel();
+        let (second, mut second_stopped) = oneshot::channel();
+        task.command(Command::Stop(first));
+        task.command(Command::Stop(second));
+        let (first_settled, second_settled) = (settle(&mut sent), settle(&mut sent));
+
+        task.answered(Answer::Settled(first_settled));
+        let first_ended = end(&mut sent);
+        task.answered(Answer::Settled(second_settled));
+        let second_settled = settle(&mut sent);
+        assert!(
+            second_stopped.try_recv().is_err(),
+            "answered before the end was"
+        );
+
+        let unreachable = Err(ApiError::BridgeUnreachable);
+        task.answered(Answer::Ended(
+            "/stream".to_owned(),
+            unreachable.clone(),
+            Some(first_ended),
+        ));
+        assert_eq!(first_stopped.try_recv(), Ok(unreachable.clone()));
+        task.answered(Answer::Settled(second_settled));
+        let second_ended = end(&mut sent);
+        assert!(second_stopped.try_recv().is_err());
+
+        task.answered(Answer::Ended(
+            "/stream".to_owned(),
+            unreachable.clone(),
+            Some(second_ended),
+        ));
+        assert_eq!(second_stopped.try_recv(), Ok(unreachable));
+        assert!(sent.try_recv().is_err());
+    }
 }
