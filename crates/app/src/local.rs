@@ -30,7 +30,8 @@
 //! [`REPORT_EVERY`], and before the next start ([`LocalPlayback::stop`]), until the Bridge
 //! answers it: it wins over every report before it, whichever way the position moved. One end
 //! at most waits, that of the Local session started last; another start, leaving the session
-//! ([`LocalPlayback::forget`]) or the App going away drop it. A retry finding its Local
+//! ([`LocalPlayback::forget`], which also waits until any end already handed to the sender
+//! is answered) or the App going away drop it. A retry finding its Local
 //! session already ended (`no_local_session`: the end before it landed, only its answer was
 //! lost) counts as done. Any answer other than `bridge_unreachable` settles it.
 //!
@@ -274,7 +275,7 @@ impl Debug for Now {
 
 /// A step asked of the task, with where it says it's done: once it acted on the player, not
 /// once the Bridge answered; a stop once the Bridge answered its end, or, with nothing
-/// playing, every call still on its way.
+/// playing, every call still on its way; a forget once every call before it is answered.
 #[derive(Debug)]
 enum Command {
     Start(Box<Now>, oneshot::Sender<()>),
@@ -314,6 +315,9 @@ enum Outgoing {
     /// Nothing to tell: answers, through the task, once every call before it is answered
     /// (a report still queued then is dropped instead, as any is with a call after it).
     Settle(oneshot::Sender<Result<(), ApiError>>),
+    /// Answers straight from the sender task once every call before it is answered; the task
+    /// dropped its end before, so nothing is sent again.
+    Drain(oneshot::Sender<()>),
 }
 
 /// The Bridge's answer to a call, back to the task. A report's (with its number) or an end's
@@ -499,7 +503,9 @@ impl LocalPlayback {
     }
 
     /// Drops an end still waiting for the Bridge, never to be sent: its session is left.
-    /// Call after [`LocalPlayback::stop`], which sends it one last time.
+    /// Call after [`LocalPlayback::stop`], which sends it one last time. Answers only once
+    /// every call already handed to the sender (a retry the timer queued meanwhile) is
+    /// answered, so none goes out after the session changes.
     pub async fn forget(&self) {
         let _ = self.ask(Command::Forget).await;
     }
@@ -653,7 +659,7 @@ impl Task {
                 if self.ending.take().is_some() {
                     tracing::info!("the session is left: its Local session's end is dropped");
                 }
-                let _ = done.send(());
+                self.send(Outgoing::Drain(done));
             }
         }
     }
@@ -937,6 +943,10 @@ impl Task {
                 let _ = answer.send(Err(ApiError::Internal));
             }
             Outgoing::End(_, None) => self.shared.halted(Halted::Api(ApiError::Internal)),
+            // Nothing can go out any more.
+            Outgoing::Drain(done) => {
+                let _ = done.send(());
+            }
         }
     }
 
@@ -992,6 +1002,9 @@ async fn send_calls(
             // Through the task, so it took every answer before this one first.
             Outgoing::Settle(answer) => {
                 let _ = answers.send(Answer::Settled(answer));
+            }
+            Outgoing::Drain(done) => {
+                let _ = done.send(());
             }
         }
     }
@@ -1106,6 +1119,51 @@ mod tests {
 
         task.answered(Answer::Ended("/stream".to_owned(), Ok(()), Some(ended)));
         assert_eq!(stopped.try_recv(), Ok(Ok(())));
+    }
+
+    /// A retry the timer queued after the stop's answer, before the forget, stays ahead of the
+    /// forget: the forget answers only once the sender drained it, and nothing is retried after.
+    #[tokio::test]
+    async fn forgetting_waits_for_a_retry_already_queued() {
+        let (mut task, mut sent) = with_an_end_waiting();
+        task.due();
+        let (forget, mut forgotten) = oneshot::channel();
+        task.command(Command::Forget(forget));
+        assert!(
+            forgotten.try_recv().is_err(),
+            "forgotten before the retry queued ahead was drained"
+        );
+        let (retry, drain) = (sent.try_recv().unwrap(), sent.try_recv().unwrap());
+        assert!(matches!(retry, Outgoing::End(_, None)), "{retry:?}");
+        assert!(matches!(drain, Outgoing::Drain(_)), "{drain:?}");
+        task.due();
+        assert!(sent.try_recv().is_err(), "retried after the forget");
+
+        // The sender, held back as during a call: the forget waits for the retry ahead of it.
+        let (to_sender, outgoing) = mpsc::unbounded_channel();
+        let (answers, mut answered) = mpsc::unbounded_channel();
+        let calls = Arc::new(AsyncMutex::new(()));
+        let held = calls.clone().lock_owned().await;
+        tokio::spawn(send_calls(
+            outgoing,
+            answers,
+            calls,
+            Duration::from_millis(100),
+        ));
+        to_sender.send(retry).unwrap();
+        to_sender.send(drain).unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            forgotten.try_recv().is_err(),
+            "forgotten while the retry is held"
+        );
+        assert!(answered.try_recv().is_err());
+        drop(held);
+        forgotten.await.unwrap();
+        assert!(
+            matches!(answered.try_recv(), Ok(Answer::Ended(..))),
+            "the retry wasn't answered before the forget"
+        );
     }
 
     /// A second stop settling behind the end the first one sent answers only after that end,
