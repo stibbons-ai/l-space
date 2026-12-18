@@ -41,10 +41,11 @@ const NOT_PLAYABLE: (StatusCode, ApiError) =
 
 /// A household of Kitchen and Office, whose queues' tracks are as long as "The Long Book"'s
 /// files, a Bridge searching it and following its clock, with the shared Audiobookshelf as its
-/// Library Server behind a forwarder, and two users logged in: Alice, who starts Handoffs, and
-/// Bob, who controls them.
+/// Library Server behind a proxy and a forwarder, and two users logged in: Alice, who starts
+/// Handoffs, and Bob, who controls them.
 struct Setup {
     abs: Arc<Audiobookshelf>,
+    proxy: LibraryProxy,
     forwarder: Forwarder,
     household: Household,
     clock: clock::ManualClock,
@@ -59,7 +60,8 @@ struct Setup {
 
 async fn setup() -> Setup {
     let abs = Audiobookshelf::shared();
-    let forwarder = Forwarder::to(abs.address()).await;
+    let proxy = LibraryProxy::to(abs.base_url()).await;
+    let forwarder = Forwarder::to(&proxy.address()).await;
     let (household, clock) = Household::with_manual_clock();
     let kitchen = household.add_player("Kitchen");
     let office = household.add_player("Office");
@@ -77,6 +79,7 @@ async fn setup() -> Setup {
     let bobs = bridge.api().login(&url, &bob.api_key.key).await;
     Setup {
         abs,
+        proxy,
         forwarder,
         household,
         clock,
@@ -1134,12 +1137,19 @@ async fn starts_override_repeat_and_shuffle_to_play_files_in_order_then_finish()
         assert_eq!(setup.track(), (Some(3), seconds(5)), "{mode:?}");
         setup.wait_for_progress((4205.0, false)).await;
         setup.advance_and_read(110).await;
+        setup.wait_for_progress((4315.0, false)).await;
+        let writes = setup.proxy.progress_writes();
         setup.read_every_second(5).await;
         assert_eq!(
             setup.household.transport_state(&setup.kitchen),
             "STOPPED",
             "{mode:?}"
         );
+        // A Finished write not confirmed in time (a slow Library Server) is tried again at the
+        // next cadence tick, on the Bridge's clock: let that come once the first try arrived.
+        let tried = async || setup.proxy.progress_writes() > writes;
+        eventually("the Finished write never came", WITHIN, tried).await;
+        setup.advance(30).await;
         setup.wait_for_progress((LENGTH, true)).await;
         eventually("the finished Handoff never ended", WITHIN, async || {
             setup.bridge.api().handoffs(&setup.bobs).await.is_empty()
