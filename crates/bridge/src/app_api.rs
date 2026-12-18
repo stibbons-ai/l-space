@@ -5,8 +5,10 @@
 
 mod supervise;
 
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::fmt::Write;
+use std::hash::Hash;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -49,6 +51,10 @@ pub struct AppApi<S> {
     /// it ending again), a control from reading what the Group plays to writing Progress, a
     /// supervisor from reading what the Group plays to writing Progress.
     turns: Arc<Turns>,
+    /// One turn per session a Local playback start, report or end is under way on, so they
+    /// take turns: a report's or end's Progress write never lands after a later start read
+    /// Progress, or after a report or end that followed it.
+    local_turns: Turns<[u8; 32]>,
     /// Each active Handoff's supervisor, timed on the system clock or a test's
     /// (`crate::test_clock`).
     supervisors: Arc<Supervisors<S>>,
@@ -83,6 +89,7 @@ impl<S: Store> AppApi<S> {
             sonos,
             listen,
             turns: Arc::clone(&turns),
+            local_turns: Turns::default(),
             supervisors: Arc::new(Supervisors::new(controls, turns, clock)),
         }
     }
@@ -855,6 +862,8 @@ impl<S: Store> AppApi<S> {
     /// replacing the session's. Answers where the App plays it from, starting at the user's
     /// Progress (0 without one, or for a Finished Item).
     async fn start_local(&self, token: SessionToken, id: ItemId) -> Result<LocalStart, ApiError> {
+        // Before reading Progress: a report or end on its way writes first.
+        let _turn = self.local_turn(&token).await;
         let session_id = SessionId::of_token(token.expose());
         let request = Request {
             operation: "start Local playback",
@@ -933,12 +942,20 @@ impl<S: Store> AppApi<S> {
         position: f64,
         duration: Option<f64>,
     ) -> Result<(), ApiError> {
+        let _turn = self.local_turn(&token).await;
         let found = self.local_session(&token, &stream).await?;
         self.write_local(&found, position, duration).await
     }
 
+    /// The session `token` names' turn on Local playback, once it is free.
+    async fn local_turn(&self, token: &SessionToken) -> Turn {
+        let session_id = SessionId::of_token(token.expose());
+        self.local_turns.of(session_id.as_bytes()).wait().await
+    }
+
     /// Writes `position` as [`AppApi::report_local`] does, then ends that Local session, also
-    /// when the write failed: the answer tells how the write went.
+    /// when the write failed: the answer tells how the write went. Once ended, another end
+    /// (or report) on it answers [`ApiError::NoLocalSession`] and writes nothing.
     async fn end_local(
         &self,
         token: SessionToken,
@@ -946,6 +963,7 @@ impl<S: Store> AppApi<S> {
         position: f64,
         duration: Option<f64>,
     ) -> Result<(), ApiError> {
+        let _turn = self.local_turn(&token).await;
         let found = self.local_session(&token, &stream).await?;
         let written = self.write_local(&found, position, duration).await;
         let FoundLocal {
@@ -1390,13 +1408,18 @@ fn start_position(
 }
 
 /// The turns on each Group a start, a control or a supervisor visit is under way on (or waits
-/// for). An entry nothing holds or waits for any more is dropped at the next lookup.
+/// for); or, keyed by session, on each session's Local playback. An entry nothing holds or
+/// waits for any more is dropped at the next lookup.
 #[derive(Debug, Default)]
-struct Turns(Mutex<HashMap<String, Weak<GroupTurn>>>);
+struct Turns<K = String>(Mutex<HashMap<K, Weak<GroupTurn>>>);
 
-impl Turns {
-    /// Group `group`'s turn; forgets the turns nothing holds.
-    fn of(&self, group: &str) -> Arc<GroupTurn> {
+impl<K: Hash + Eq> Turns<K> {
+    /// Group (or session) `group`'s turn; forgets the turns nothing holds.
+    fn of<Q>(&self, group: &Q) -> Arc<GroupTurn>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ToOwned<Owned = K> + ?Sized,
+    {
         let mut turns = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         turns.retain(|_, turn| turn.strong_count() > 0);
         if let Some(turn) = turns.get(group).and_then(Weak::upgrade) {
@@ -1434,6 +1457,14 @@ impl GroupTurn {
         })
     }
 
+    /// Waits for the turn, however long.
+    async fn wait(self: &Arc<Self>) -> Turn {
+        Turn {
+            of: Arc::clone(self),
+            _held: Arc::clone(&self.lock).lock_owned().await,
+        }
+    }
+
     /// Waits for the turn, Group `group`'s, at most `wait`; past it, logs that `not_done`
     /// (what the caller then doesn't do) and answers [`ApiError::GroupFailed`].
     async fn take(
@@ -1442,20 +1473,14 @@ impl GroupTurn {
         wait: Duration,
         not_done: &'static str,
     ) -> Result<Turn, ApiError> {
-        let held = tokio::time::timeout(wait, Arc::clone(&self.lock).lock_owned())
-            .await
-            .map_err(|_| {
-                tracing::warn!(
-                    group,
-                    not_done,
-                    wait_ms = wait.as_millis(),
-                    "the Group is busy with another start or control"
-                );
-                ApiError::GroupFailed
-            })?;
-        Ok(Turn {
-            of: Arc::clone(self),
-            _held: held,
+        tokio::time::timeout(wait, self.wait()).await.map_err(|_| {
+            tracing::warn!(
+                group,
+                not_done,
+                wait_ms = wait.as_millis(),
+                "the Group is busy with another start or control"
+            );
+            ApiError::GroupFailed
         })
     }
 }

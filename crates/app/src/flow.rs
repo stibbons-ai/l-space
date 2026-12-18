@@ -603,12 +603,16 @@ impl App {
     /// back failed: the Item, its podcast's episodes and Home are read again, as far as that
     /// works. On any other failure that keeps the session the screen stays as shown. Either way
     /// it says why; a mark whose answer was lost (the App gave up waiting, for example) may
-    /// still land on the Library Server, which opening the Item again shows.
+    /// still land on the Library Server, which opening the Item again shows. An end of the
+    /// Item's Local playback lands first ([`App::end_lands_first`]).
     pub async fn mark_finished(&mut self, finished: bool) {
         let Screen::Item { item, .. } = &self.screen else {
             return;
         };
         let id = item.id.clone();
+        if !self.end_lands_first(&id).await {
+            return;
+        }
         match self.call(api::mark_finished(id.clone(), finished)).await {
             Ok(item) => {
                 for screen in &mut self.back {
@@ -729,7 +733,8 @@ impl App {
     /// Item, noting where it plays; or shows why it could not start. A Group that is gone
     /// (`group_not_found`) has the picker list the Groups afresh, with that notice; if they
     /// can't be listed, the picker keeps its list and shows why instead (an ended session
-    /// leads to Login).
+    /// leads to Login). An end of the Item's Local playback lands first
+    /// ([`App::end_lands_first`]).
     pub async fn play_on(&mut self, group: &str) {
         let Screen::PlayOn {
             item,
@@ -745,6 +750,9 @@ impl App {
             .iter()
             .find(|listed| listed.id == group)
             .map_or_else(|| group.to_owned(), |listed| listed.name.clone());
+        if !self.end_lands_first(&id).await {
+            return;
+        }
         match self
             .call(api::start_handoff(id, group.to_owned(), Some(from_start)))
             .await
@@ -759,6 +767,24 @@ impl App {
         }
     }
 
+    /// Before an action writes or reads Item `id`'s Progress: an end of its Local playback on
+    /// its way, or waiting for the Bridge, lands first, so it can't land over the action's
+    /// write later. Returns whether the action goes on; if the end failed, the screen says why
+    /// instead (an ended session leads to Login). One that still can't reach the Bridge keeps
+    /// waiting for it, so the action can be tried again.
+    async fn end_lands_first(&mut self, id: &ItemId) -> bool {
+        let Some(local) = &self.local else {
+            return true;
+        };
+        match local.land_end(id).await {
+            Ok(()) => true,
+            Err(error) => {
+                self.failed(error).await;
+                false
+            }
+        }
+    }
+
     /// Whether the Item screen offers to play its Item on this phone: only where the App has a
     /// player (iOS), and for an Item that plays on a Group too.
     pub fn can_play_on_phone(&self) -> bool {
@@ -768,7 +794,10 @@ impl App {
     /// On the Item screen, plays its Item on this phone from the person's Progress, and opens
     /// Now playing, to come back from to the Item; or shows why it could not start. Whatever
     /// played on the phone ends first, its position written as Progress (as does an end still
-    /// on its way); if that write failed, the new Now playing says so
+    /// on its way, or one waiting for the Bridge, sent once more). An end that still can't
+    /// reach the Bridge keeps waiting for it, and nothing starts: the start would replace its
+    /// Local session, so the end could never land; the Item screen says why. If the write
+    /// failed otherwise, the new Now playing says so
     /// ([`Notice::LocalEndNotSaved`]). A player failure not yet shown is only logged, as is
     /// the end after it should that have failed too, unless it ended the session: the Item it
     /// was about no longer plays.
@@ -780,6 +809,10 @@ impl App {
         };
         let (local, bridge_url, id) = (local.clone(), bridge_url.clone(), item.id.clone());
         let ended = match (local.stop().await, local.take_halted()) {
+            (Err(error @ ApiError::BridgeUnreachable), _) => {
+                self.set_notice(Notice::Api(error));
+                return;
+            }
             (Err(error), _) | (Ok(()), Some(Halted::Api(error))) => {
                 match self.session_call_failed(error).await {
                     Some(error) => Some(Notice::LocalEndNotSaved(error)),
@@ -965,9 +998,10 @@ impl App {
     }
 
     /// Ends Local playback, as far as the Bridge can be told, before the session it belongs to
-    /// is left: what plays, and any end still on its way, all sent with that session's token.
-    /// Why it stopped on its own, not yet said, is dropped: logged, never shown to the next
-    /// session.
+    /// is left: what plays, and any end still on its way or waiting for the Bridge, all sent
+    /// with that session's token; an end that still can't reach the Bridge is dropped, never
+    /// sent as another session. Why it stopped on its own, not yet said, is dropped: logged,
+    /// never shown to the next session.
     async fn end_local_playback(&self) {
         let Some(local) = &self.local else {
             return;
@@ -975,6 +1009,7 @@ impl App {
         if let Err(error) = local.stop().await {
             tracing::warn!(%error, "Local playback ended here; its last position isn't written");
         }
+        local.forget().await;
         if let Some(halted) = local.take_halted() {
             tracing::warn!(
                 ?halted,
@@ -1301,9 +1336,12 @@ impl App {
         // The process-wide header carries `token` until the restore below, for every call: no
         // guard restores it if this future is dropped midway, which is safe while `act` runs
         // every action to its end, as the screen that started it stays until `act` sets the
-        // result. Local playback's sender task calls on its own, so callers end Local playback
-        // first (`log_out`), or put it off until Local playback has stopped, then wait for an
-        // end on its way (`end_replaced`).
+        // result. Local playback's sender task calls on its own: its calls are held back
+        // meanwhile, and go out with the selected session's token after.
+        let _calls = match &self.local {
+            Some(local) => Some(local.hold_calls().await),
+            None => None,
+        };
         authorize(Some(token));
         match self.call(api::logout()).await {
             Ok(()) => {}
@@ -1339,8 +1377,7 @@ impl App {
 
     /// Ends the sessions `log_in` replaced that the device no longer holds, on the Bridge that
     /// issued them; those of another Bridge are dropped unsent. While Local playback runs,
-    /// they wait until it has stopped and a Stop, a halt shown, or a save follows: its reports
-    /// would go out with their token meanwhile.
+    /// they wait until it has stopped and a Stop, a halt shown, or a save follows.
     async fn end_replaced(&mut self) {
         if self.unheld.is_empty() {
             return;
@@ -1353,8 +1390,10 @@ impl App {
                 );
                 return;
             }
-            // Nothing plays: this only waits for an end still on its way, which goes out with
-            // the selected session's token; the task logged it if it's gone.
+            // Nothing plays: this only waits for an end still on its way (or sends one waiting
+            // for the Bridge once more), which goes out with the selected session's token; the
+            // task logged it if it's gone. One due later waits while `end_session` swaps the
+            // token, then goes out with the selected session's.
             let _ = local.stop().await;
         }
         for (bridge_url, token) in std::mem::take(&mut self.unheld) {
