@@ -104,6 +104,8 @@ pub(crate) struct ZoneMember {
 /// as is a `ZoneGroup` whose coordinator an earlier one has, and every one after the first
 /// [`ssdp::MAX_PLAYERS`]: a household has no more, and each costs calls to its coordinator.
 /// `Satellite` elements (bonded home theatre speakers on current firmware) are not members.
+/// A member repeated within its Group is kept once, at its first place; a repeat telling it
+/// differently contradicts the first and counts as left out.
 /// Also returns whether nothing was left out: only then does a Group's absence or a smaller
 /// membership say anything about the household.
 pub(crate) fn zone_groups(state: &str) -> Result<(Vec<ZoneGroup>, bool), Malformed> {
@@ -114,6 +116,7 @@ pub(crate) fn zone_groups(state: &str) -> Result<(Vec<ZoneGroup>, bool), Malform
         .ok_or(Malformed::Missing("ZoneGroups"))?;
     let mut groups: Vec<ZoneGroup> = Vec::new();
     let (mut skipped_groups, mut skipped_members, mut duplicates, mut excess) = (0, 0, 0, 0);
+    let mut contradictory = 0;
     for group in groups_root
         .children()
         .filter(|node| node.has_tag_name("ZoneGroup"))
@@ -130,13 +133,24 @@ pub(crate) fn zone_groups(state: &str) -> Result<(Vec<ZoneGroup>, bool), Malform
             excess += 1;
             continue;
         }
-        let mut members = Vec::new();
+        let mut members: Vec<ZoneMember> = Vec::new();
+        let mut places = std::collections::HashMap::new();
         for member in group
             .children()
             .filter(|node| node.has_tag_name("ZoneGroupMember"))
         {
             match zone_member(member) {
-                Some(member) => members.push(member),
+                Some(member) => match places.get(&member.uuid) {
+                    Some(&first) => {
+                        if members[first] != member {
+                            contradictory += 1;
+                        }
+                    }
+                    None => {
+                        places.insert(member.uuid.clone(), members.len());
+                        members.push(member);
+                    }
+                },
                 None => skipped_members += 1,
             }
         }
@@ -145,14 +159,15 @@ pub(crate) fn zone_groups(state: &str) -> Result<(Vec<ZoneGroup>, bool), Malform
             members,
         });
     }
-    let complete = skipped_groups + skipped_members + duplicates + excess == 0;
+    let complete = skipped_groups + skipped_members + duplicates + contradictory + excess == 0;
     if !complete {
         tracing::warn!(
             skipped_groups,
             skipped_members,
             duplicates,
+            contradictory,
             excess,
-            "left out Groups and members of a Group topology: without a Sonos player UUID, with a coordinator already listed, or past the most Groups kept"
+            "left out Groups and members of a Group topology: without a Sonos player UUID, with a coordinator already listed, repeating a member differently, or past the most Groups kept"
         );
     }
     Ok((groups, complete))
@@ -382,6 +397,40 @@ mod tests {
         let (groups, complete) = zone_groups(coordinator).unwrap();
         assert!(!complete);
         assert_eq!(groups.len(), 1);
+    }
+
+    /// A member repeated as itself is kept once, in its first place, and the topology stays
+    /// complete; repeated differently, the first is kept but the topology is incomplete.
+    #[test]
+    fn a_repeated_member_is_kept_once_and_a_contradicting_one_is_incomplete() {
+        let repeated = r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_K">
+            <ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/>
+            <ZoneGroupMember UUID="RINCON_B" ZoneName="Bath"/>
+            <ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/>
+          </ZoneGroup></ZoneGroups>"#;
+        let kitchen_and_bath = vec![ZoneGroup {
+            coordinator: "RINCON_K".into(),
+            members: vec![
+                member("RINCON_K", "Kitchen", true),
+                member("RINCON_B", "Bath", true),
+            ],
+        }];
+        assert_eq!(
+            zone_groups(repeated).unwrap(),
+            (kitchen_and_bath.clone(), true)
+        );
+        let contradicting = repeated.replacen(
+            r#"<ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/>
+          </ZoneGroup>"#,
+            r#"<ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen" Invisible="1"/>
+          </ZoneGroup>"#,
+            1,
+        );
+        assert_ne!(contradicting, repeated);
+        assert_eq!(
+            zone_groups(&contradicting).unwrap(),
+            (kitchen_and_bath, false)
+        );
     }
 
     #[test]

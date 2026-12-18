@@ -235,6 +235,9 @@ pub enum Fault {
     /// player's (as a Group's coordinator and as a member), the rest of the document valid;
     /// it answers everything else correctly.
     MalformedTopology,
+    /// Every player's `GetZoneGroupState` answer lists it twice, identically, as a member of
+    /// its Group; it answers everything else correctly.
+    DuplicateTopologyMember,
 }
 
 /// A fake Sonos household; dropping it stops every player.
@@ -1033,6 +1036,14 @@ impl HouseholdState {
                 .players
                 .iter()
                 .filter(|player| player.group == coordinator);
+            let members = members.flat_map(|player| {
+                let times = if matches!(player.fault, Fault::DuplicateTopologyMember) {
+                    2
+                } else {
+                    1
+                };
+                std::iter::repeat_n(player, times)
+            });
             for player in members {
                 xml.push_str(&format!(
                     r#"<ZoneGroupMember UUID="{}" Location="{}" ZoneName="{}"{}/>"#,
@@ -1283,7 +1294,8 @@ async fn control(State(served): State<Served>, headers: HeaderMap, request: Stri
             | Fault::FailGroupVolume
             | Fault::SlowTransport(_)
             | Fault::EmptyTopology
-            | Fault::MalformedTopology,
+            | Fault::MalformedTopology
+            | Fault::DuplicateTopologyMember,
         ) => false,
         // Removed from the household: as good as unplugged.
         None => return StatusCode::SERVICE_UNAVAILABLE.into_response(),

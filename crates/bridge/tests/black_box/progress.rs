@@ -2683,6 +2683,10 @@ async fn takeover_after_a_control_read_a_foreign_source_keeps_a_pending_finished
         FakeTrack::new("Radio", Duration::from_secs(3600)),
     );
     let writes = proxy.progress_writes();
+    // The refused Pause wakes Takeover at once; its key check (made before its Finished
+    // write, never by the refused Pause) is held until writes are checked and enabled.
+    let identities = proxy.identity_requests();
+    let identity = proxy.hold_next_identity();
     let refused = setup
         .bridge
         .api()
@@ -2691,6 +2695,13 @@ async fn takeover_after_a_control_read_a_foreign_source_keeps_a_pending_finished
     assert_eq!(refused, NO_HANDOFF);
     assert_eq!(proxy.progress_writes(), writes, "the pause wrote Progress");
     proxy.fail_progress_writes(0);
+    eventually(
+        "the Takeover's identity check never arrived",
+        WITHIN,
+        async || proxy.identity_requests() > identities,
+    )
+    .await;
+    identity.release().await;
     setup.advance(30).await;
     setup.wait_until_no_handoff().await;
     assert_gone(&old).await;
@@ -3774,6 +3785,43 @@ async fn an_empty_topology_keeps_the_handoff_and_its_progress_until_it_recovers(
         .wait_for_progress(&setup.alice, &episode, (60.0, false))
         .await;
     assert_eq!(setup.handoffs().await, 1);
+}
+
+/// A topology listing Kitchen twice in its own, otherwise unchanged Group is no regroup: the
+/// Handoff, its stream and Alice's Progress stay.
+#[tokio::test]
+async fn a_member_listed_twice_does_not_end_a_handoff() {
+    let setup = setup().await;
+    let episode = setup.episode(0);
+    let old_stream = alice_playing(&setup, 30).await;
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    setup.household.drop_notifications(true);
+    let topology_reads = || {
+        let read = "ZoneGroupTopology#GetZoneGroupState";
+        setup.household.asked(&setup.kitchen, read) + setup.household.asked(&setup.office, read)
+    };
+    let (reads, playback_reads) = (topology_reads(), setup.asked(READ));
+    setup
+        .household
+        .set_fault(&setup.kitchen, Fault::DuplicateTopologyMember);
+    setup.hint(1).await;
+    // The hint reads the topology, decides on it, then reads Kitchen's playback.
+    eventually(
+        "the hint never read the topology, then Kitchen",
+        WITHIN,
+        async || topology_reads() > reads && setup.asked(READ) > playback_reads,
+    )
+    .await;
+    // Once a turn-taking request is done, so is whatever the hint did holding the turn.
+    setup.settle().await;
+    assert_eq!(setup.handoffs().await, 1);
+    assert!(serves(&old_stream).await);
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((11.0, false))
+    );
 }
 
 /// A topology leaving out a player it can't parse (Bedroom's UUID malformed, beside Kitchen's

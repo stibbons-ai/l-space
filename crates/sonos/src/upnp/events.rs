@@ -384,6 +384,7 @@ async fn subscribe(
     match granted {
         Ok((new_sid, lifetime)) => {
             let renew = lifetime.map(|lifetime| began + lifetime / 2);
+            let expires = lifetime.map(|lifetime| began + lifetime);
             let mut subscriptions = shared
                 .events
                 .subscriptions
@@ -402,7 +403,7 @@ async fn subscribe(
                     sid: new_sid,
                     sequence,
                     value,
-                    expires: lifetime.map(|lifetime| began + lifetime),
+                    expires,
                 },
             );
             drop(subscriptions);
@@ -410,7 +411,18 @@ async fn subscribe(
             if fresh {
                 shared.events.wake();
             }
-            renew.map(|at| at.max(clock.now() + Duration::from_millis(100)))
+            // At least 100 ms out, but halfway into what is left of a still-live lease (a late
+            // short grant) so the renewal keeps its SID; a lapsed one waits the full 100 ms.
+            let now = clock.now();
+            renew.zip(expires).map(|(at, expires)| {
+                let left = expires.saturating_duration_since(now);
+                let floor = if left.is_zero() {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_millis(100).min(left / 2)
+                };
+                at.max(now + floor)
+            })
         }
         Err(reason) => {
             // Only a publisher's invalid-SID response revokes a still-valid lease. Transient

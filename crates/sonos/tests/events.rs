@@ -115,7 +115,11 @@ impl Drop for Server {
 }
 
 async fn serve(router: Router) -> (std::net::SocketAddr, Server) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    serve_on("127.0.0.1:0", router).await
+}
+
+async fn serve_on(bind: &str, router: Router) -> (std::net::SocketAddr, Server) {
+    let listener = tokio::net::TcpListener::bind(bind).await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
         axum::serve(listener, router).await.unwrap();
@@ -648,10 +652,82 @@ async fn a_late_transient_renewal_failure_retries_before_the_lease_expires() {
     .await;
 }
 
+/// A `Second-1` grant whose response arrives at 950 ms is still renewed under its SID before
+/// it expires at 1 s, not by a fresh SUBSCRIBE after it lapsed.
+#[tokio::test]
+async fn a_late_successful_short_grant_still_renews_before_expiry() {
+    const PATH: &str = "/MediaRenderer/AVTransport/Event";
+    const SID: &str = "uuid:transport";
+    let lease_clock = clock::ManualClock::new();
+    let start = clock::Clock::now(&lease_clock);
+    let requests = Arc::new(Mutex::new(Vec::<(Duration, bool)>::new()));
+    let (release, released) = tokio::sync::watch::channel(false);
+    let (seen, time) = (Arc::clone(&requests), lease_clock.clone());
+    let (player, _player) = serve(Router::new().fallback(any(
+        move |uri: Uri, headers: HeaderMap| {
+            let (seen, time, mut released) = (Arc::clone(&seen), time.clone(), released.clone());
+            async move {
+                let mut answer = HeaderMap::new();
+                if uri.path() != PATH {
+                    answer.insert("sid", "uuid:topology".parse().unwrap());
+                    answer.insert("timeout", "Second-infinite".parse().unwrap());
+                    return (StatusCode::OK, answer);
+                }
+                let first = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push((
+                        clock::Clock::now(&time) - start,
+                        headers.contains_key("sid"),
+                    ));
+                    seen.len() == 1
+                };
+                if first {
+                    released.wait_for(|released| *released).await.unwrap();
+                }
+                answer.insert("sid", SID.parse().unwrap());
+                answer.insert("timeout", "Second-1".parse().unwrap());
+                (StatusCode::OK, answer)
+            }
+        },
+    )))
+    .await;
+    let advertised = vec![("RINCON_FAKE00000101400".to_owned(), player)];
+    let (discovery, _ssdp) = ssdp(Arc::new(Mutex::new(advertised))).await;
+    let upnp = sonos::Upnp::start(discovery, Arc::new(clock::SystemClock));
+    let _events = upnp.events(
+        "127.0.0.1:3000".parse().unwrap(),
+        Arc::new(lease_clock.clone()),
+    );
+    until("the fresh SUBSCRIBE never came", || {
+        requests.lock().unwrap().len() == 1
+    })
+    .await;
+    lease_clock.advance(Duration::from_millis(950));
+    release.send(true).unwrap();
+    let body = r#"<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0"/>"#;
+    until("the late grant was never taken", || {
+        upnp.notify(SID, 0, body) == Notification::Accepted
+    })
+    .await;
+    // 999 ms: still live; the renewal must already be out.
+    lease_clock.advance(Duration::from_millis(49));
+    until("no renewal while the lease was live", || {
+        requests.lock().unwrap().len() >= 2
+    })
+    .await;
+    let requests = requests.lock().unwrap();
+    assert!(
+        requests[1].1 && requests[1].0 < Duration::from_secs(1),
+        "instead of renewing while live, the client sent: {requests:?}"
+    );
+}
+
 /// A same-SID renewal keeps the lease's sequence and source values: a replay from before it
 /// is still ignored, and an unchanged source told again wakes nothing. A fresh grant whose
 /// first notification reached the Bridge before the SUBSCRIBE response (refused then, its
-/// SID unknown) wakes reconciliation itself.
+/// SID unknown) wakes reconciliation itself. The callback listener is the wildcard, as
+/// deployed: the CALLBACK advertised is the routed address, and a real NOTIFY to it after the
+/// grant is accepted and wakes reconciliation.
 #[tokio::test]
 async fn a_renewal_keeps_sequence_and_values_and_a_fresh_grant_covers_an_early_callback() {
     const PATH: &str = "/MediaRenderer/AVTransport/Event";
@@ -666,13 +742,19 @@ async fn a_renewal_keeps_sequence_and_values_and_a_fresh_grant_covers_an_early_c
     // publisher may, and records the Bridge's answer, before answering itself.
     let (release, released) = tokio::sync::watch::channel(false);
     let early = Arc::new(Mutex::new(None::<StatusCode>));
+    let advertised_callback = Arc::new(Mutex::new(None::<String>));
     let renewals = Arc::new(AtomicUsize::new(0));
-    let (notified, renewed) = (Arc::clone(&early), Arc::clone(&renewals));
+    let (notified, renewed, told) = (
+        Arc::clone(&early),
+        Arc::clone(&renewals),
+        Arc::clone(&advertised_callback),
+    );
     let (player, _player) = serve(Router::new().fallback(any(
         move |uri: Uri, headers: HeaderMap| {
-            let (notified, renewed, mut released) = (
+            let (notified, renewed, told, mut released) = (
                 Arc::clone(&notified),
                 Arc::clone(&renewed),
+                Arc::clone(&told),
                 released.clone(),
             );
             let early_body = early_body.clone();
@@ -688,6 +770,7 @@ async fn a_renewal_keeps_sequence_and_values_and_a_fresh_grant_covers_an_early_c
                 } else {
                     released.wait_for(|released| *released).await.unwrap();
                     let callback = headers["callback"].to_str().unwrap();
+                    *told.lock().unwrap() = Some(callback.to_owned());
                     let callback = &callback[1..callback.len() - 1];
                     let status = reqwest::Client::new()
                         .request(reqwest::Method::from_bytes(b"NOTIFY").unwrap(), callback)
@@ -708,12 +791,14 @@ async fn a_renewal_keeps_sequence_and_values_and_a_fresh_grant_covers_an_early_c
     let advertised = vec![("RINCON_FAKE00000101400".to_owned(), player)];
     let (discovery, _ssdp) = ssdp(Arc::new(Mutex::new(advertised))).await;
     let upnp = Arc::new(sonos::Upnp::start(discovery, Arc::new(clock::SystemClock)));
-    let (listen, _callback) = serve(
+    let (listen, _callback) = serve_on(
+        "0.0.0.0:0",
         Router::new()
             .fallback(any(callback))
             .with_state(Arc::clone(&upnp)),
     )
     .await;
+    assert!(listen.ip().is_unspecified());
     let lease_clock = clock::ManualClock::new();
     let mut events = upnp.events(listen, Arc::new(lease_clock.clone()));
     // The topology lease's own fresh grant wakes first; the transport grant is still held.
@@ -732,6 +817,28 @@ async fn a_renewal_keeps_sequence_and_values_and_a_fresh_grant_covers_an_early_c
         Some(StatusCode::PRECONDITION_FAILED),
         "the early callback was not refused before the grant"
     );
+    // The player is on loopback, so the routed CALLBACK host is 127.0.0.1.
+    let routed = format!("http://127.0.0.1:{}/sonos/events", listen.port());
+    assert_eq!(
+        advertised_callback.lock().unwrap().as_deref(),
+        Some(format!("<{routed}>").as_str()),
+        "the wildcard listener was not advertised as its routed address"
+    );
+    assert!(!events.has_changed().unwrap());
+    let status = reqwest::Client::new()
+        .request(reqwest::Method::from_bytes(b"NOTIFY").unwrap(), &routed)
+        .header("sid", SID)
+        .body(change("http://bridge/confirmed.mp3"))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(status, StatusCode::OK, "the granted callback was refused");
+    assert!(
+        events.has_changed().unwrap(),
+        "an accepted callback did not wake reconciliation"
+    );
+    events.borrow_and_update();
     // Sequence 5 tells the old stream.
     let old = change("http://bridge/old.mp3");
     assert_eq!(upnp.notify(SID, 5, &old), Notification::Accepted);
