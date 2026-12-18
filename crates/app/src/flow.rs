@@ -768,7 +768,8 @@ impl App {
     /// On the Item screen, plays its Item on this phone from the person's Progress, and opens
     /// Now playing, to come back from to the Item; or shows why it could not start. Whatever
     /// played on the phone ends first, its position written as Progress (as does an end still
-    /// on its way); if that write failed, the new Now playing says so
+    /// on its way, or one waiting for the Bridge, sent once more); if that write failed, the
+    /// new Now playing says so
     /// ([`Notice::LocalEndNotSaved`]). A player failure not yet shown is only logged, as is
     /// the end after it should that have failed too, unless it ended the session: the Item it
     /// was about no longer plays.
@@ -965,9 +966,10 @@ impl App {
     }
 
     /// Ends Local playback, as far as the Bridge can be told, before the session it belongs to
-    /// is left: what plays, and any end still on its way, all sent with that session's token.
-    /// Why it stopped on its own, not yet said, is dropped: logged, never shown to the next
-    /// session.
+    /// is left: what plays, and any end still on its way or waiting for the Bridge, all sent
+    /// with that session's token; an end that still can't reach the Bridge is dropped, never
+    /// sent as another session. Why it stopped on its own, not yet said, is dropped: logged,
+    /// never shown to the next session.
     async fn end_local_playback(&self) {
         let Some(local) = &self.local else {
             return;
@@ -975,6 +977,7 @@ impl App {
         if let Err(error) = local.stop().await {
             tracing::warn!(%error, "Local playback ended here; its last position isn't written");
         }
+        local.forget().await;
         if let Some(halted) = local.take_halted() {
             tracing::warn!(
                 ?halted,
@@ -1353,8 +1356,10 @@ impl App {
                 );
                 return;
             }
-            // Nothing plays: this only waits for an end still on its way, which goes out with
-            // the selected session's token; the task logged it if it's gone.
+            // Nothing plays: this only waits for an end still on its way (or sends one waiting
+            // for the Bridge once more), which goes out with the selected session's token; the
+            // task logged it if it's gone. One due while `end_session` swaps the token waits:
+            // the sender only sends as the session that started it.
             let _ = local.stop().await;
         }
         for (bridge_url, token) in std::mem::take(&mut self.unheld) {
