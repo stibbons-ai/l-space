@@ -5726,6 +5726,113 @@ fn an_end_waiting_for_the_bridge_lands_before_a_group_starts() {
     });
 }
 
+/// The player fails at 40 with the Bridge there, and the end's Progress write hangs at the
+/// Library Server on its first attempt; the App is back on the Item screen. Release the hold
+/// with [`release_after_quiet`].
+async fn failed_at_40_with_its_end_held(
+    front: &str,
+    home: &str,
+    library_log: &ProxyLog,
+    stall: &AtomicBool,
+    user: &AbsUser,
+    clock: &ManualClock,
+    abs: &Audiobookshelf,
+) -> Phone {
+    let episode = abs.seeded().episode(1);
+    let mut phone = on_episode_of(front, home, user, clock, abs, 1).await;
+    phone.app.play_on_phone().await;
+    clock.advance(REPORT_EVERY);
+    progress_becomes(abs, user, &episode, (30.0, false)).await;
+    clock.advance(Duration::from_secs(10));
+    let writes = requests(library_log, "PATCH /api/me/progress/");
+    stall.store(true, Ordering::SeqCst);
+    phone.events.send(PlayerEvent::Failed).unwrap();
+    eventually(
+        "the end's Progress write reached the Library Server",
+        || requests(library_log, "PATCH /api/me/progress/") == writes + 1,
+    )
+    .await;
+    phone.app.go_back();
+    phone
+}
+
+/// The player fails with the Bridge there, and the person marks the Item Finished while the
+/// end's Progress write still hangs on its first attempt: the end lands first, once, and
+/// never over the mark.
+#[test]
+fn an_end_on_its_first_attempt_lands_before_a_mark() {
+    let abs = Audiobookshelf::shared();
+    let (home, library_log, stall) = progress_stalling_proxy(&abs);
+    let bridge = TestBridge::start(&named_library_server_toml(&home, "Home"));
+    let (front, log, _) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone { mut app, .. } = failed_at_40_with_its_end_held(
+            &front,
+            &home,
+            &library_log,
+            &stall,
+            &user,
+            &clock,
+            &abs,
+        )
+        .await;
+
+        tokio::join!(app.mark_finished(true), release_after_quiet(&stall));
+
+        assert_eq!(app.screen().notice(), None);
+        assert_eq!(abs.item_progress(&user, &episode).await, Some((40.0, true)));
+        clock.advance(REPORT_EVERY * 3);
+        assert_eq!(ends_sent(&log).await, 1);
+        assert_eq!(abs.item_progress(&user, &episode).await, Some((40.0, true)));
+    });
+}
+
+/// As [`an_end_on_its_first_attempt_lands_before_a_mark`], playing the Item on a Group: the
+/// Group starts where the phone failed, and the end never lands while it plays.
+#[test]
+fn an_end_on_its_first_attempt_lands_before_a_group_starts() {
+    let (household, _) = Household::with_manual_clock();
+    let kitchen = household.add_player("Kitchen");
+    let abs = Audiobookshelf::shared();
+    let (home, library_log, stall) = progress_stalling_proxy(&abs);
+    let bridge = TestBridge::start(&home_with_sonos_toml(&home, household.ssdp()));
+    let (front, log, _) = bridge_behind_outage(&bridge);
+    let clock = ManualClock::new();
+    run(async || {
+        let user = abs.new_user().await;
+        let episode = abs.seeded().episode(1);
+        let Phone { mut app, .. } = failed_at_40_with_its_end_held(
+            &front,
+            &home,
+            &library_log,
+            &stall,
+            &user,
+            &clock,
+            &abs,
+        )
+        .await;
+
+        app.open_play_on().await;
+        tokio::join!(app.play_on(kitchen.uuid()), release_after_quiet(&stall));
+
+        assert_eq!(
+            app.screen().notice(),
+            Some(&Notice::PlayingOn("Kitchen".to_owned()))
+        );
+        assert_eq!(household.position(&kitchen), Duration::from_secs(40));
+        clock.advance(REPORT_EVERY * 3);
+        assert_eq!(ends_sent(&log).await, 1);
+        assert_eq!(
+            abs.item_progress(&user, &episode).await,
+            Some((40.0, false))
+        );
+        assert_eq!(household.transport_state(&kitchen), "PLAYING");
+    });
+}
+
 /// The end still can't reach the Bridge though the rest does: marking the Item, or playing it
 /// on a Group, says the Bridge can't be reached and does nothing, so the end can't land over
 /// it later. The end keeps waiting; once it lands, both work.
