@@ -607,26 +607,16 @@ impl<S: Store> Supervisor<S> {
                     not_before = now + END_RECHECK;
                 }
                 event_due = None;
-                let first_finish = then == Then::Finish;
-                match self.event(cadence, first_finish).await {
+                match self.event(cadence, then == Then::Finish).await {
                     Break(()) => return,
                     Continue((retry, next)) => {
                         reconcile = retry;
                         if next != Then::Wait {
                             not_before = now;
                         }
-                        // The first Finished attempt stays due at once until it is made: an
-                        // event that couldn't make it (busy, unreadable) leaves it to a visit.
-                        then = if first_finish
-                            && next == Then::Wait
-                            && matches!(
-                                self.known().ending,
-                                Some(Ending::Finish { attempt: 1, .. })
-                            ) {
-                            Then::Finish
-                        } else {
-                            next
-                        };
+                        // An event that couldn't make the first Finished attempt (busy,
+                        // unreadable) leaves it to the cadence, never to a retry every second.
+                        then = next;
                     }
                 }
                 continue;

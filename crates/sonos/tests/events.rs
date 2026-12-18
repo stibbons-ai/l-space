@@ -43,12 +43,13 @@ async fn subscribe(
     (StatusCode::OK, answer)
 }
 
-/// Stalled peers: each request stalls, counted while its handler runs (and, without a `SID`,
-/// in `fresh`), unless `lease` grants each endpoint's first request a 1 s lease (its `SID`
-/// renewals then stall while it lapses).
+/// Stalled peers: each request stalls, counted while its handler runs, with its high-water
+/// mark in `peak` (and, without a `SID`, in `fresh`), unless `lease` grants each endpoint's
+/// first request a 1 s lease (its `SID` renewals then stall while it lapses).
 #[derive(Clone, Default)]
 struct Stalled {
     in_flight: Arc<AtomicUsize>,
+    peak: Arc<AtomicUsize>,
     fresh: Arc<AtomicUsize>,
     lease: bool,
     granted: Arc<Mutex<BTreeSet<String>>>,
@@ -78,7 +79,8 @@ async fn stalled(
     if !headers.contains_key("sid") {
         stalled.fresh.fetch_add(1, Ordering::SeqCst);
     }
-    stalled.in_flight.fetch_add(1, Ordering::SeqCst);
+    let open = stalled.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+    stalled.peak.fetch_max(open, Ordering::SeqCst);
     let _open = InFlight(Arc::clone(&stalled.in_flight));
     std::future::pending().await
 }
@@ -241,6 +243,8 @@ async fn short_leases_with_stalled_peers(stalled_peers: usize, leased: bool) {
             .any(|(at, renewal)| *renewal && *at > saturated + Duration::from_secs(2))
     })
     .await;
+    // Through 2 s of saturation, stalled attempts never took more than their request slots.
+    assert_eq!(stalled_state.peak.load(Ordering::SeqCst), slots);
     let requests = publisher.requests.lock().unwrap().clone();
     assert_eq!(
         requests.iter().filter(|(_, renewal)| !renewal).count(),

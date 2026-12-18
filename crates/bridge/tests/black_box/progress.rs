@@ -3572,6 +3572,77 @@ async fn a_hint_does_not_displace_the_first_finished_write() {
     assert_eq!(proxy.progress_writes(), writes + 1);
 }
 
+/// As above, but Kitchen can't tell what it plays when the hint reads it, and stays so for
+/// 10 seconds: the first Finished write, not made, waits for the next tick instead of asking
+/// Alice's key and reading Kitchen every second. Readable again, it is written there.
+#[tokio::test]
+async fn an_unreadable_group_after_the_end_is_not_read_every_second_for_the_finished_write() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    setup
+        .start(&setup.alices, &episode, Some(EPISODE_DURATIONS[0]))
+        .await;
+    let stream = setup.household.fetched(&setup.kitchen).await.uri;
+    eventually("leases never established", WITHIN, async || {
+        setup.household.subscriptions().len() == 4
+    })
+    .await;
+    setup.household.drop_notifications(true);
+    setup.advance(590).await;
+    setup
+        .wait_for_progress(&setup.alice, &episode, (590.0, false))
+        .await;
+    setup.advance_and_settle(5).await;
+    setup.read_every_second(4).await;
+    setup.settle().await;
+    let writes = proxy.progress_writes();
+    let mut held = setup
+        .household
+        .hold_next_call(&setup.kitchen, "GetPositionInfo");
+    setup.advance(1).await;
+    held.arrived().await;
+    let mut identity = proxy.hold_next_identity_answer();
+    setup.hint(1).await;
+    held.release();
+    identity.answered().await;
+    setup
+        .household
+        .set_fault(&setup.kitchen, Fault::FailTransportInfo);
+    let reads = || setup.asked(READ) + setup.asked(READ_POSITION);
+    let before = reads();
+    identity.release();
+    eventually("Kitchen was never read for the hint", WITHIN, async || {
+        reads() > before
+    })
+    .await;
+    setup.settle().await;
+    let before = (proxy.identity_requests(), reads());
+    for _ in 0..10 {
+        setup.advance(1).await;
+        setup.settle().await;
+    }
+    assert!(
+        proxy.identity_requests() <= before.0 + 1,
+        "Alice's key asked {} times in 10 seconds",
+        proxy.identity_requests() - before.0
+    );
+    assert!(
+        reads() <= before.1 + 2,
+        "Kitchen read {} times in 10 seconds",
+        reads() - before.1
+    );
+    assert_eq!(setup.handoffs().await, 1);
+    assert_eq!(proxy.progress_writes(), writes);
+    setup.household.set_fault(&setup.kitchen, Fault::None);
+    setup.advance(30).await;
+    setup
+        .wait_for_progress(&setup.alice, &episode, (EPISODE_DURATIONS[0], true))
+        .await;
+    setup.wait_until_no_handoff().await;
+    assert_gone(&stream).await;
+    assert_eq!(proxy.progress_writes(), writes + 1);
+}
+
 /// A Finished write failed at the end (a Library Server outage); a hint finds Radio, and
 /// while Alice's key is checked Kitchen is back, stopped, on the old stream. The check made
 /// for the source spends no Finished retry; the retry at the next tick still lands.
