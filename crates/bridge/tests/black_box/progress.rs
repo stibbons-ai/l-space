@@ -2514,6 +2514,75 @@ async fn takeover_preserves_a_due_finished_update_after_a_failed_write() {
         .await;
 }
 
+/// Alice's Finished write at the end of the Item failed and is still due; the old stream is
+/// played again outside the App, to 5 seconds, unseen by supervision. A regroup then ends the
+/// Handoff with that 5, not Finished: replay on the exact stream drops the pending Finished, as
+/// an ordinary visit would.
+#[tokio::test]
+async fn takeover_after_the_old_stream_plays_again_drops_a_pending_finished() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let old = played_again_with_finished_pending(&proxy, &setup).await;
+    setup.household.join(&setup.office, &setup.kitchen);
+    setup.hint(1).await;
+    setup.wait_until_no_handoff().await;
+    assert_gone(&old).await;
+    assert_eq!(
+        setup.progress(&setup.alice, &setup.episode(0)).await,
+        Some((5.0, false))
+    );
+}
+
+/// As before, but Bob's start wins Kitchen's turn while Takeover checks Alice's key: the
+/// replacement drops the pending Finished alike, writes 5, and Bob's stream plays.
+#[tokio::test]
+async fn a_replacement_after_the_old_stream_plays_again_drops_a_pending_finished() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let old = played_again_with_finished_pending(&proxy, &setup).await;
+    let regroup = || {
+        setup.household.drop_notifications(false);
+        setup.household.join(&setup.office, &setup.kitchen);
+    };
+    let (identity, ()) =
+        replace_during_the_takeover_check(&proxy, &setup, regroup, async || {}).await;
+    drop(identity);
+    assert_gone(&old).await;
+    let new = setup.household.uri(&setup.kitchen).unwrap();
+    assert_ne!(new, old);
+    assert!(serves(&new).await);
+    assert_eq!(
+        setup.progress(&setup.alice, &setup.episode(0)).await,
+        Some((5.0, false))
+    );
+}
+
+/// With notifications dropped: Alice's Handoff played to its end, its Finished write failed
+/// and still due, then Kitchen resumed on the old stream outside the App and played to 5
+/// seconds, unseen by supervision; the Library Server takes writes again. Returns the stream.
+async fn played_again_with_finished_pending(proxy: &LibraryProxy, setup: &Setup) -> String {
+    eventually("leases never established", WITHIN, async || {
+        setup.household.subscriptions().len() == 4
+    })
+    .await;
+    setup.household.drop_notifications(true);
+    setup.ended_with_finished_failing(proxy, usize::MAX).await;
+    let old = setup.household.uri(&setup.kitchen).unwrap();
+    let player = sonos::Upnp::start(setup.household.ssdp(), Arc::new(clock::SystemClock));
+    player.resume(setup.kitchen.uuid()).await.unwrap();
+    setup.clock.advance(Duration::from_secs(5));
+    assert_eq!(setup.household.transport_state(&setup.kitchen), "PLAYING");
+    assert_eq!(setup.household.position(&setup.kitchen).as_secs(), 5);
+    assert_eq!(
+        setup.household.uri(&setup.kitchen).as_deref(),
+        Some(old.as_str())
+    );
+    assert_ne!(
+        setup.progress(&setup.alice, &setup.episode(0)).await,
+        Some((EPISODE_DURATIONS[0], true))
+    );
+    proxy.fail_progress_writes(0);
+    old
+}
+
 #[tokio::test]
 async fn takeover_after_stopped_resume_retains_the_last_reliable_position() {
     let setup = setup().await;
@@ -3231,6 +3300,44 @@ async fn takeover_by_regroup_while_playing_is_never_finished_when_a_replacement_
         .await;
 }
 
+/// As before, but notifications are dropped and Bob starts right after Office joins, before
+/// supervision reads the regroup: the start's own complete topology read is the Takeover
+/// evidence for Alice's Handoff, so its final Progress is 605, never Finished, and Bob's stream
+/// plays.
+#[tokio::test]
+async fn takeover_seen_only_by_a_starts_topology_read_is_never_finished() {
+    let (_proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    setup
+        .set_progress(&setup.alice, &episode, 590.0, false)
+        .await;
+    setup.start(&setup.alices, &episode, None).await;
+    setup.advance_and_settle(15).await;
+    let old = setup.household.uri(&setup.kitchen).unwrap();
+    assert_eq!(setup.household.transport_state(&setup.kitchen), "PLAYING");
+    assert_eq!(setup.household.position(&setup.kitchen).as_secs(), 605);
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((590.0, false))
+    );
+    setup.household.drop_notifications(true);
+    setup.household.join(&setup.office, &setup.kitchen);
+    setup
+        .bridge
+        .api()
+        .start_handoff_from_start(&setup.bobs, &setup.episode(1), setup.kitchen.uuid())
+        .await;
+    assert_gone(&old).await;
+    assert_bobs_handoff_listed(&setup).await;
+    let new = setup.household.uri(&setup.kitchen).unwrap();
+    assert_ne!(new, old);
+    assert!(serves(&new).await);
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((605.0, false))
+    );
+}
+
 /// Kitchen regroups while playing the old stream, cached at 30 seconds; Takeover waits for
 /// Alice's key check, and Kitchen plays on to 40 seconds, unseen by the Bridge, before Bob's
 /// start wins Kitchen's turn. The replacement writes Alice's final Progress from the position
@@ -3602,7 +3709,7 @@ async fn takeover_seen_by_a_refused_control_before_acting_survives_a_cleared_sou
 
 /// Kitchen plays Radio while Bob's forward skip waits for the Item's length: its read after
 /// the length refuses it before any Seek, nothing written, and that read ends the Handoff with
-/// the cached 30.
+/// the skip's own earlier read of the old stream, 60, not the cached 30.
 #[tokio::test]
 async fn takeover_seen_by_a_skip_after_the_length_survives_a_cleared_source() {
     let (proxy, setup) = setup_with_proxy().await;
@@ -3627,12 +3734,12 @@ async fn takeover_seen_by_a_skip_after_the_length_survives_a_cleared_source() {
     assert_eq!(refused, NO_HANDOFF);
     assert_eq!(setup.asked("AVTransport#Seek"), seeks);
     assert_eq!(proxy.progress_writes(), writes, "the skip wrote Progress");
-    ends_on_the_controls_evidence(&setup, &stream, identity, (30.0, false)).await;
+    ends_on_the_controls_evidence(&setup, &stream, identity, (60.0, false)).await;
 }
 
 /// Kitchen plays Radio while Bob's Seek is on its way: the Seek lands on Radio, its read after
-/// refuses the skip, nothing written, and that read ends the Handoff with the cached 30, not
-/// the Seek's target.
+/// refuses the skip, nothing written, and that read ends the Handoff with the skip's own read
+/// of the old stream before the Seek, 60: neither the cached 30 nor the Seek's target, 90.
 #[tokio::test]
 async fn takeover_seen_by_a_refused_seek_survives_a_cleared_source() {
     let (proxy, setup) = setup_with_proxy().await;
@@ -3658,7 +3765,53 @@ async fn takeover_seen_by_a_refused_seek_survives_a_cleared_source() {
     // From 60 seconds, landed on Radio.
     assert_eq!(setup.household.position(&setup.kitchen).as_secs(), 90);
     assert_eq!(proxy.progress_writes(), writes, "the skip wrote Progress");
-    ends_on_the_controls_evidence(&setup, &stream, identity, (30.0, false)).await;
+    ends_on_the_controls_evidence(&setup, &stream, identity, (60.0, false)).await;
+}
+
+/// Bob's skip reads Kitchen at 60 on the old stream, cached at 30 during
+/// [`tick_checking_the_key`]; its Seek applies there, to 90, but the read after it fails. The
+/// skip fails, writes nothing and, the read failing alone, ends nothing. Radio then ends the
+/// Handoff with the skip's own read, 60: neither the cached 30 nor the unverified target.
+#[tokio::test]
+async fn a_skip_whose_read_after_the_seek_fails_never_credits_its_target() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let (stream, identity) = tick_checking_the_key(&proxy, &setup).await;
+    let writes = proxy.progress_writes();
+    let mut held = setup.household.hold_next_call(&setup.kitchen, "Seek");
+    let api = setup.bridge.api();
+    let skip = api.control_error(
+        &setup.bobs,
+        setup.kitchen.uuid(),
+        GroupControl::Skip(Skip::Forward30),
+    );
+    let fault = async {
+        held.arrived().await;
+        setup
+            .household
+            .set_fault(&setup.kitchen, Fault::FailTransportInfo);
+        held.release();
+    };
+    let (failed, ()) = tokio::join!(skip, fault);
+    assert_eq!(failed, GROUP_FAILED);
+    assert_eq!(setup.household.position(&setup.kitchen).as_secs(), 90);
+    assert_eq!(
+        setup.household.uri(&setup.kitchen).as_deref(),
+        Some(stream.as_str())
+    );
+    assert_eq!(proxy.progress_writes(), writes, "the skip wrote Progress");
+    assert_eq!(setup.handoffs().await, 1);
+    assert!(serves(&stream).await);
+    setup.household.set_fault(&setup.kitchen, Fault::None);
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack::new("Radio", Duration::from_secs(3600)),
+    );
+    identity.release();
+    setup.wait_until_no_handoff().await;
+    assert_gone(&stream).await;
+    setup
+        .wait_for_progress(&setup.alice, &setup.episode(0), (60.0, false))
+        .await;
 }
 
 /// Kitchen plays Radio while Bob's Pause is on its way: the Pause pauses Radio, and Bob's
@@ -4294,6 +4447,58 @@ async fn a_replacement_after_a_failed_natural_end_writes_no_progress_again() {
         .wait_for_progress(&setup.bob, &setup.episode(1), (30.0, false))
         .await;
     assert_bobs_handoff_listed(&setup).await;
+}
+
+/// A start whose healthy topology read holds no Group (every player telling an empty one) is
+/// refused as not found before it waits for the turn, and leaves Alice's active Handoff as it
+/// was: no playback command, no final Progress for it, the same Handoff listed and its stream
+/// still served.
+#[tokio::test]
+async fn a_start_finding_no_group_keeps_the_active_handoff() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    let stream = alice_playing(&setup, 30).await;
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    setup.household.drop_notifications(true);
+    let listed = setup.bridge.api().handoffs(&setup.bobs).await;
+    assert_eq!(listed.len(), 1);
+    let writes = proxy.progress_writes();
+    let sent = setup.household.actions_of(&setup.kitchen).len();
+    setup
+        .household
+        .set_fault(&setup.kitchen, Fault::EmptyTopology);
+    setup
+        .household
+        .set_fault(&setup.office, Fault::EmptyTopology);
+    let refused = setup
+        .bridge
+        .api()
+        .start_handoff_error(&setup.bobs, &setup.episode(1), setup.kitchen.uuid())
+        .await;
+    assert_eq!(
+        refused,
+        (reqwest::StatusCode::NOT_FOUND, api::ApiError::GroupNotFound)
+    );
+    let calls = setup.household.actions_of(&setup.kitchen);
+    assert!(
+        calls[sent..]
+            .iter()
+            .all(|action| action == "ZoneGroupTopology#GetZoneGroupState"),
+        "the refused start called Kitchen: {:?}",
+        &calls[sent..]
+    );
+    setup.household.set_fault(&setup.kitchen, Fault::None);
+    setup.household.set_fault(&setup.office, Fault::None);
+    assert_eq!(setup.bridge.api().handoffs(&setup.bobs).await, listed);
+    assert!(serves(&stream).await);
+    assert_eq!(proxy.progress_writes(), writes);
+    assert_eq!(
+        setup.progress(&setup.alice, &episode).await,
+        Some((11.0, false))
+    );
+    assert_eq!(setup.household.transport_state(&setup.kitchen), "PLAYING");
 }
 
 /// A start whose topology read fails before it waits for the turn (every player answering

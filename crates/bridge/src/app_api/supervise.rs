@@ -229,6 +229,38 @@ fn played_to_end(last: Seen, at: Instant, length: Option<f64>) -> Option<Progres
     ProgressUpdate::finished(length).filter(|_| reached >= length)
 }
 
+/// Takeover's final Progress for a Handoff of an Item `length` seconds long, if known: its
+/// pending Finished write, unless `exact`, a read of the Handoff's exact stream, finds it played
+/// again (playing or paused), as an ordinary visit drops it; else the position that read
+/// reliably tells, else `cached`, the last reliable old-stream position, never Finished.
+pub(super) fn takeover_progress(
+    finished: Option<ProgressUpdate>,
+    exact: Option<&sonos::Playback>,
+    cached: Option<Duration>,
+    length: Option<f64>,
+) -> Option<ProgressUpdate> {
+    let replayed = exact.is_some_and(|playback| {
+        matches!(
+            playback.state,
+            sonos::TransportState::Playing | sonos::TransportState::Paused
+        )
+    });
+    finished.filter(|_| !replayed).or_else(|| {
+        let position = exact.and_then(reliable_position).or(cached)?;
+        Some(ProgressUpdate::at(position.as_secs_f64(), length).never_finished())
+    })
+}
+
+/// Whether `current`, a Group in a complete topology, has other members than `members`, the
+/// UUIDs a Handoff's complete topology baselined.
+pub(super) fn members_changed(members: &[String], current: &sonos::Group) -> bool {
+    current.members.len() != members.len()
+        || current
+            .members
+            .iter()
+            .any(|member| !members.contains(&member.id))
+}
+
 /// The supervisors running, one per Group with an active Handoff, and what they act with.
 pub(super) struct Supervisors<S> {
     running: Mutex<HashMap<String, Running>>,
@@ -390,6 +422,15 @@ impl<S: Store> Supervisors<S> {
         }
     }
 
+    /// The stream of Group `group`'s supervised Handoff and the members a complete topology
+    /// baselined for it, if both are known.
+    pub(super) fn baseline(&self, group: &str) -> Option<(StreamId, Vec<String>)> {
+        let running = self.lock();
+        let running = running.get(group)?;
+        let members = lock(&running.known).members.clone()?;
+        Some((running.stream, members))
+    }
+
     /// The stream of Group `group`'s Handoff whose Takeover's final Progress was attempted,
     /// holding the Group's turn: only removing it from the store remains, so no control acts
     /// on it. A replacement stops that supervisor under the turn, so this never names another.
@@ -439,8 +480,15 @@ impl<S: Store> Supervisors<S> {
     /// Tells the supervisor of `stream`'s Handoff on Group `group`, if that is the one
     /// running, what a control's reads last showed of that exact stream, holding the Group's
     /// turn: `foreign` sets Takeover evidence and wakes it to reconcile once it gets the turn,
-    /// the exact stream clears it.
-    pub(super) fn sighted(&self, group: &str, stream: &StreamId, foreign: bool) {
+    /// the exact stream clears it. `position`, the last reliable position they read on that
+    /// stream, if any, is cached as one.
+    pub(super) fn sighted(
+        &self,
+        group: &str,
+        stream: &StreamId,
+        foreign: bool,
+        position: Option<Duration>,
+    ) {
         let running = self.lock();
         let Some(running) = running
             .get(group)
@@ -448,7 +496,12 @@ impl<S: Store> Supervisors<S> {
         else {
             return;
         };
-        lock(&running.known).foreign = foreign;
+        let mut known = lock(&running.known);
+        known.foreign = foreign;
+        if let Some(position) = position {
+            known.position = position;
+        }
+        drop(known);
         running.seen.send_replace(());
     }
 
@@ -760,13 +813,10 @@ impl<S: Store> Supervisor<S> {
             }
             let regrouped = !groups.is_empty()
                 && current.is_none_or(|current| {
-                    known.members.as_ref().is_some_and(|members| {
-                        current.members.len() != members.len()
-                            || current
-                                .members
-                                .iter()
-                                .any(|member| !members.contains(&member.id))
-                    })
+                    known
+                        .members
+                        .as_ref()
+                        .is_some_and(|members| members_changed(members, current))
                 });
             known.regrouped |= regrouped;
             known.regrouped
@@ -845,22 +895,21 @@ impl<S: Store> Supervisor<S> {
             let known = self.known();
             (known.position, known.length, known.ending)
         };
-        // Regrouping can leave the old coordinator reading the old stream reliably.
-        let position = playback
-            .as_ref()
-            .filter(|playback| plays_stream(playback, &self.stream))
-            .and_then(reliable_position)
-            .unwrap_or(position);
         if !matches!(ending, Some(Ending::Store)) {
-            let update = match ending {
-                Some(Ending::Finish { update, .. }) => update,
-                None => ProgressUpdate::at(position.as_secs_f64(), length).never_finished(),
-                Some(Ending::Store) => unreachable!(),
+            let finished = match ending {
+                Some(Ending::Finish { update, .. }) => Some(update),
+                None | Some(Ending::Store) => None,
             };
-            if let Some(acting) = checked {
+            // Regrouping can leave the old coordinator reading the old stream reliably.
+            let exact = playback
+                .as_ref()
+                .filter(|playback| plays_stream(playback, &self.stream));
+            if let Some(update) = takeover_progress(finished, exact, Some(position), length)
+                && let Some(acting) = checked
+            {
                 match self.write(&found, acting, update, "Takeover").await {
                     Wrote::Revoked => return Break(()),
-                    Wrote::Not if matches!(ending, Some(Ending::Finish { .. })) => {
+                    Wrote::Not if update.is_finished() => {
                         tracing::error!(
                             group,
                             user_id = found.active.handoff.started_by.user_id,
