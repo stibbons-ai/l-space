@@ -1017,6 +1017,30 @@ async fn a_forward_skip_waiting_for_the_length_skips_from_where_the_group_is_the
 }
 
 #[tokio::test]
+async fn a_length_only_the_library_server_tells_bounds_a_forward_skip() {
+    let (_forwarder, proxy, setup) = setup_without_lengths().await;
+    let api = setup.bridge.api();
+    let episode = setup.episode(0);
+    setup.start(&episode, &setup.kitchen).await;
+    // Neither the start nor the Group knew the 600 s; only the Library Server tells it now.
+    proxy.show_lengths();
+    setup.clock.advance(seconds(590));
+
+    assert_eq!(
+        api.skip_group(&setup.bobs, setup.kitchen.uuid(), Skip::Forward30)
+            .await,
+        playback(TransportState::Playing, 600.0, 600.0)
+    );
+    let sought = setup.household.sought(&setup.kitchen);
+    assert_eq!(
+        sought.last(),
+        Some(&sonos_fake::Seek::new("REL_TIME", "0:10:00"))
+    );
+    assert_eq!(setup.position(&setup.kitchen), seconds(600));
+    assert_eq!(setup.progress(&setup.alice, &episode).await, Some(600.0));
+}
+
+#[tokio::test]
 async fn a_forward_skip_on_an_item_of_unknown_length_is_refused() {
     let abs = Audiobookshelf::shared();
     let proxy = LibraryProxy::to(abs.base_url()).await;
