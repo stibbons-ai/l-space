@@ -10,6 +10,23 @@
 //! doesn't resume it. A supervisor that panics is logged and forgotten; its Handoff stays,
 //! unsupervised.
 //!
+//! GENA source/topology hints are reconciled with current state, never applied as snapshots.
+//! Takeover evidence is a foreign track URL, else, with no track, a foreign selected source,
+//! or a healthy topology read showing the Group's membership changed; an empty, failed or
+//! incomplete read is none. A foreign source read (by it or a control, refused or not) stays
+//! this supervisor's evidence, across later empty or failed reads and reconciliations cut
+//! short, until the exact stream is read again (by it or a control); one a control read wakes
+//! it to reconcile. A start replacing the Handoff first honors it for the replaced Handoff's
+//! final Progress; the new Handoff starts without it. A Takeover attempts final
+//! unfinished Progress before ending (never marked Finished by Audiobookshelf itself, as no
+//! natural end was seen), or preserves an already-known Finished update without rewriting one
+//! already completed. It never controls the new source. If the old stream is gone, its last
+//! reliable playing/paused position (or a successful seek's target) is used without
+//! extrapolation; failed reads widen the normal cadence-sized accuracy gap. A confirmed
+//! regroup is kept for a start that replaces the Handoff first. Once the final attempt was
+//! made, only removing this exact stream from the store remains: retried after a storage
+//! failure without reading or writing again, and a replacement writes nothing for it.
+//!
 //! End-of-Item detection assumes a Group stops (`STOPPED`) on the Handoff's stream at the end
 //! of a single URL, as `sonos-fake` models it. It never relies on the position a stopped Group
 //! tells (real hardware may tell 0 then; unverified): from about [`END_SLACK`] before the
@@ -34,11 +51,13 @@
 //!
 //! The Finished write at the end is tried at most [`FINISH_TRIES`] times, again at the next
 //! cadence tick after one that didn't land (failed, unconfirmed, or the key's user not known),
-//! and each time only while the Group is still found stopped on the Handoff's stream, not
-//! seen playing there since: found playing or paused there again, the Handoff goes on as
-//! before, without it (and so on something else, logged). After the last failure the Handoff
-//! ends all the same (logged as an error, the Finished lost). A key revoked meanwhile ends it
-//! same rule. A control that leaves the Group playing drops what is left of the end at once,
+//! never on an unrelated hint, and each ordinary retry only while the Group is still found
+//! stopped on the Handoff's stream, not seen playing there since: found playing or paused there
+//! again, the Handoff goes on without it. An empty URI preserves the pending Finished without
+//! retrying its write; positive Takeover evidence makes one final attempt before ending. While
+//! empty, identity is still checked once per cadence (bounded by [`CHECK_TIME`]). After the
+//! last ordinary failure the Handoff ends all the same (logged as an error, Finished lost).
+//! A revoked key ends it too. A control that leaves the Group playing drops the ending,
 //! under the Group's turn ([`Supervisors::seen`]), and a visit acts only on what is left of it
 //! once it holds the turn. A start replacing a Handoff whose Finished write is still pending
 //! makes that write itself; one replacing a Handoff whose Group stopped on its stream since
@@ -57,7 +76,8 @@ use store::{GroupHandoff, Handoff, Store, StreamId};
 use tokio::sync::watch;
 
 use super::{
-    Acting, Budget, CONTROL_TURN_TIME, Controls, Turns, Wanted, Wrote, plays_stream, told_length,
+    Acting, Budget, CONTROL_TURN_TIME, Controls, Turns, Wanted, Wrote, plays_stream, sighting,
+    told_length,
 };
 
 /// How often a playing Handoff's Progress is written, on the Bridge's clock. A tick that finds
@@ -136,6 +156,23 @@ struct Known {
     /// What was last seen of the Group: by the start, a visit, or a control
     /// ([`Supervisors::seen`]).
     last: Seen,
+    /// Last reliable old-stream position, including a paused position. Never extrapolated
+    /// across a source change, whose exact time is not known.
+    position: Duration,
+    /// A healthy topology read showed this exact stream's Group regrouped: Takeover evidence a
+    /// replacement honors even if it wins the Group's turn before the supervisor finalizes.
+    regrouped: bool,
+    /// The Group's members (UUIDs) a complete topology last baselined: the one the start
+    /// played it by, else, after an incomplete one, the first complete read with the Group.
+    /// A regroup before that read is not seen.
+    members: Option<Vec<String>>,
+    /// Takeover's final Progress was attempted: only removing this exact stream from the store
+    /// remains, retried without reading the Group again and never written again.
+    finalized: bool,
+    /// A read (the supervisor's or a control's) found a foreign source, and none of this exact
+    /// stream came after it: Takeover evidence kept until the exact stream is read again, and
+    /// honored by a replacement as `regrouped` is.
+    foreign: bool,
 }
 
 /// What a start replacing a Handoff learns from its supervisor ([`Supervisors::replaced`]).
@@ -145,6 +182,18 @@ pub(super) struct Replaced {
     pub(super) length: Option<f64>,
     /// The Finished write at the end of the Item, if it is still to be made.
     pub(super) finished: Option<ProgressUpdate>,
+    /// Last reliable old-stream position; none without a supervisor.
+    pub(super) position: Option<Duration>,
+    /// The supervisor's final Progress is settled: Finished was written, or its tries ran out
+    /// (logged as lost), or Takeover's final Progress was attempted; only removing the Handoff
+    /// from the store remains, so a replacement writes no Progress for it.
+    pub(super) settled: bool,
+    /// A healthy topology read showed the Group regrouped: Takeover, whatever the old stream
+    /// does now.
+    pub(super) regrouped: bool,
+    /// A read found a foreign source with none of the old stream since: Takeover, unless the
+    /// replacement's own read finds the old stream again.
+    pub(super) foreign: bool,
     /// What the supervisor last saw of the Group; none without a supervisor.
     last: Option<Seen>,
 }
@@ -180,12 +229,49 @@ fn played_to_end(last: Seen, at: Instant, length: Option<f64>) -> Option<Progres
     ProgressUpdate::finished(length).filter(|_| reached >= length)
 }
 
+/// Takeover's final Progress for a Handoff of an Item `length` seconds long, if known: its
+/// pending Finished write, unless `exact`, a read of the Handoff's exact stream, finds it played
+/// again (playing or paused), as an ordinary visit drops it; else the position that read
+/// reliably tells, else `cached`, the last reliable old-stream position, never Finished.
+pub(super) fn takeover_progress(
+    finished: Option<ProgressUpdate>,
+    exact: Option<&sonos::Playback>,
+    cached: Option<Duration>,
+    length: Option<f64>,
+) -> Option<ProgressUpdate> {
+    let replayed = exact.is_some_and(played_again);
+    finished.filter(|_| !replayed).or_else(|| {
+        let position = exact.and_then(reliable_position).or(cached)?;
+        Some(ProgressUpdate::at(position.as_secs_f64(), length).never_finished())
+    })
+}
+
+/// Whether `playback`, a read of a Handoff's exact stream, finds it played again past a
+/// pending end of its Item: playing or paused, as an ordinary visit takes it.
+pub(super) fn played_again(playback: &sonos::Playback) -> bool {
+    matches!(
+        playback.state,
+        sonos::TransportState::Playing | sonos::TransportState::Paused
+    )
+}
+
+/// Whether `current`, a Group in a complete topology, has other members than `members`, the
+/// UUIDs a Handoff's complete topology baselined.
+pub(super) fn members_changed(members: &[String], current: &sonos::Group) -> bool {
+    current.members.len() != members.len()
+        || current
+            .members
+            .iter()
+            .any(|member| !members.contains(&member.id))
+}
+
 /// The supervisors running, one per Group with an active Handoff, and what they act with.
 pub(super) struct Supervisors<S> {
     running: Mutex<HashMap<String, Running>>,
     controls: Controls<S>,
     turns: Arc<Turns>,
     clock: Arc<dyn Clock>,
+    events: watch::Receiver<u64>,
 }
 
 impl<S> std::fmt::Debug for Supervisors<S> {
@@ -209,12 +295,18 @@ struct Running {
 
 impl<S: Store> Supervisors<S> {
     /// None running yet; they act with `controls`, take `turns` and are timed on `clock`.
-    pub(super) fn new(controls: Controls<S>, turns: Arc<Turns>, clock: Arc<dyn Clock>) -> Self {
+    pub(super) fn new(
+        controls: Controls<S>,
+        turns: Arc<Turns>,
+        clock: Arc<dyn Clock>,
+        events: watch::Receiver<u64>,
+    ) -> Self {
         Self {
             running: Mutex::default(),
             controls,
             turns,
             clock,
+            events,
         }
     }
 
@@ -237,6 +329,7 @@ impl<S: Store> Supervisors<S> {
         stream: StreamId,
         length: Option<f64>,
         position: Duration,
+        members: Option<Vec<String>>,
     ) {
         if length.is_none() {
             tracing::info!(
@@ -256,7 +349,14 @@ impl<S: Store> Supervisors<S> {
             length,
             ending: None,
             last: seen,
+            position,
+            regrouped: false,
+            members,
+            finalized: false,
+            foreign: false,
         }));
+        let mut events = self.events.clone();
+        events.mark_unchanged();
         let supervisor = Supervisor {
             controls: self.controls.clone(),
             turns: Arc::clone(&self.turns),
@@ -264,6 +364,7 @@ impl<S: Store> Supervisors<S> {
             handoff: handoff.clone(),
             stream,
             known: Arc::clone(&known),
+            events,
         };
         let forget = Forget {
             supervisors: Arc::clone(self),
@@ -317,8 +418,30 @@ impl<S: Store> Supervisors<S> {
         Replaced {
             length: known.length,
             finished,
+            position: Some(known.position),
+            settled: known.finalized || matches!(known.ending, Some(Ending::Store)),
+            regrouped: known.regrouped,
+            foreign: known.foreign,
             last: Some(known.last),
         }
+    }
+
+    /// The stream of Group `group`'s supervised Handoff and the members a complete topology
+    /// baselined for it, if both are known.
+    pub(super) fn baseline(&self, group: &str) -> Option<(StreamId, Vec<String>)> {
+        let running = self.lock();
+        let running = running.get(group)?;
+        let members = lock(&running.known).members.clone()?;
+        Some((running.stream, members))
+    }
+
+    /// The stream of Group `group`'s Handoff whose Takeover's final Progress was attempted,
+    /// holding the Group's turn: only removing it from the store remains, so no control acts
+    /// on it. A replacement stops that supervisor under the turn, so this never names another.
+    pub(super) fn finalized(&self, group: &str) -> Option<StreamId> {
+        let running = self.lock();
+        let running = running.get(group)?;
+        lock(&running.known).finalized.then_some(running.stream)
     }
 
     /// Tells the supervisor of Group `group`'s Handoff, if any, how a control just left the
@@ -326,8 +449,12 @@ impl<S: Store> Supervisors<S> {
     /// when playing without telling where). Taken under the turn, it is what was last seen of
     /// the Group from now on, until a visit reads it again; playing, it drops what was left of
     /// the end of the Item at once (logged), so neither a visit waiting for the turn nor a
-    /// start replacing the Handoff acts on it.
-    pub(super) fn seen(&self, group: &str, playback: &Playback) {
+    /// start replacing the Handoff acts on it. `position` is the caller's reliable old-stream
+    /// position, if any; a resume from stopped must not cache the pre-resume stopped zero.
+    /// Takeover evidence comes only from the control's actual reads ([`Self::sighted`]),
+    /// never from this derived `playback`.
+    pub(super) fn seen(&self, group: &str, playback: &Playback, position: Option<Duration>) {
+        // The resulting state still schedules cadence writes after resume.
         let playing = playback
             .position
             .filter(|_| playback.state == TransportState::Playing)
@@ -339,6 +466,9 @@ impl<S: Store> Supervisors<S> {
             };
             let mut known = lock(&running.known);
             known.last = seen;
+            if let Some(position) = position {
+                known.position = position;
+            }
             if playback.state == TransportState::Playing {
                 drop_ending(
                     &mut known,
@@ -349,6 +479,43 @@ impl<S: Store> Supervisors<S> {
             drop(known);
             running.seen.send_replace(());
         }
+    }
+
+    /// Tells the supervisor of `stream`'s Handoff on Group `group`, if that is the one
+    /// running, what a control's reads last showed of that exact stream, holding the Group's
+    /// turn: `foreign` sets Takeover evidence and wakes it to reconcile once it gets the turn,
+    /// the exact stream clears it. `position`, the last reliable position they read on that
+    /// stream, if any, is cached as one. `replayed`, any of them found that stream played
+    /// again ([`played_again`]), drops what was left of the end of the Item, as a visit would.
+    pub(super) fn sighted(
+        &self,
+        group: &str,
+        stream: &StreamId,
+        foreign: bool,
+        replayed: bool,
+        position: Option<Duration>,
+    ) {
+        let running = self.lock();
+        let Some(running) = running
+            .get(group)
+            .filter(|running| running.stream == *stream)
+        else {
+            return;
+        };
+        let mut known = lock(&running.known);
+        known.foreign = foreign;
+        if let Some(position) = position {
+            known.position = position;
+        }
+        if replayed {
+            drop_ending(
+                &mut known,
+                &running.handoff,
+                "a control read the Handoff played again",
+            );
+        }
+        drop(known);
+        running.seen.send_replace(());
     }
 
     /// Forgets the supervisor of `stream` on Group `group`, which ended by itself.
@@ -365,6 +532,17 @@ impl<S: Store> Supervisors<S> {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Running>> {
         lock(&self.running)
     }
+}
+
+/// Stopped transports may report zero on hardware (unverified). Conservatively retain the
+/// earlier playing/paused observation instead.
+pub(super) fn reliable_position(playback: &sonos::Playback) -> Option<Duration> {
+    playback.position.filter(|_| {
+        matches!(
+            playback.state,
+            sonos::TransportState::Playing | sonos::TransportState::Paused
+        )
+    })
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -404,6 +582,7 @@ struct Supervisor<S> {
     handoff: Handoff,
     stream: StreamId,
     known: Arc<Mutex<Known>>,
+    events: watch::Receiver<u64>,
 }
 
 /// What is left to do for a Handoff played to the end of its Item.
@@ -432,6 +611,12 @@ enum Then {
     Write,
 }
 
+/// A near-end visit either leaves work or requests full current-state reconciliation.
+enum Visit {
+    Next(Then),
+    Reconcile,
+}
+
 /// Forgets what was left of the end of `handoff`'s Item in `known`, if anything, as `why`
 /// says it no longer is (logged).
 fn drop_ending(known: &mut Known, handoff: &Handoff, why: &'static str) {
@@ -456,10 +641,14 @@ fn drop_ending(known: &mut Known, handoff: &Handoff, why: &'static str) {
 impl<S: Store> Supervisor<S> {
     /// Supervises until the Handoff ends, or `seen` is dropped.
     async fn run(&self, mut seen: watch::Receiver<()>) {
+        let mut events = self.events.clone();
         let started = self.known().last.at;
         let mut tick = started + CADENCE;
         let mut not_before = started;
         let mut then = Then::Wait;
+        // Reconcile once after start: hints may have arrived since membership was captured.
+        let mut event_due: Option<Instant> = Some(started);
+        let mut reconcile = true;
         loop {
             let Known { ending, last, .. } = *self.known();
             // The next read for the end of the Item, when that is all there is to do: also for
@@ -473,6 +662,8 @@ impl<S: Store> Supervisor<S> {
                 (Then::Wait, Some(_)) => tick,
                 (Then::Wait, None) => end.map_or(tick, |end| end.min(tick)),
             };
+            let scheduled = wake.max(not_before);
+            let wake = event_due.map_or(wake.max(not_before), |due| due.min(wake.max(not_before)));
             tokio::select! {
                 // A control's sighting first, so a visit on a passed wake acts on it.
                 biased;
@@ -482,27 +673,58 @@ impl<S: Store> Supervisor<S> {
                     }
                     // What a control saw is already what was last seen ([`Supervisors::seen`]).
                     seen.mark_unchanged();
+                    // A foreign source it read is reconciled at once ([`Supervisors::sighted`]).
+                    if self.known().foreign {
+                        event_due = Some(self.clock.now());
+                        reconcile = true;
+                    }
                     continue;
                 }
-                () = self.clock.sleep_until(wake.max(not_before)) => {}
+                changed = events.changed() => {
+                    if changed.is_err() { return; }
+                    event_due = Some(self.clock.now());
+                    reconcile = true;
+                    continue;
+                }
+                () = self.clock.sleep_until(wake) => {}
             }
             let now = self.clock.now();
-            // Whether the reads near the end began by `at`, for the Group as last seen.
             let reading_end_by = |at: Instant| self.end_due(&last, at) == Some(at);
-            // A tick among the reads near the end is one of them, as is a revisit for a write
-            // once they began: it neither asks whom the key acts for nor writes, so those reads
-            // stay about a second apart. Judged at the tick, not at this visit's time, which
-            // falls after the tick unless the tick came on a read's time exactly; or at the
-            // last sighting, when that came after the tick (a visit that began before the tick
-            // read after it, having waited for the Group's turn).
-            let (wanted, cadence) = match then {
-                Then::Write => (true, !reading_end_by(now)),
-                Then::Wait | Then::Finish => {
-                    let ticked = now >= tick;
-                    let at = tick.max(last.at);
-                    (ticked, ticked && !end.is_some_and(|_| reading_end_by(at)))
+            if reconcile || now >= tick {
+                // Failed hints retry on the existing schedule. Near-end cadence eligibility
+                // is judged at the tick or a later sighting, not this potentially late wake:
+                // a pre-end tick must still write even if its visit runs into the end reads.
+                let cadence = if then == Then::Write {
+                    !reading_end_by(now)
+                } else {
+                    now >= tick && !end.is_some_and(|_| reading_end_by(tick.max(last.at)))
+                };
+                if cadence || event_due.is_none() || scheduled <= now {
+                    while tick <= now {
+                        tick += CADENCE;
+                    }
                 }
-            };
+                if event_due.is_none() || scheduled <= now {
+                    not_before = now + END_RECHECK;
+                }
+                event_due = None;
+                match self.event(cadence, then == Then::Finish).await {
+                    Break(()) => return,
+                    Continue((retry, next)) => {
+                        reconcile = retry;
+                        if next != Then::Wait {
+                            not_before = now;
+                        }
+                        // An event that couldn't make the first Finished attempt (busy,
+                        // unreadable) leaves it to the cadence, never to a retry every second.
+                        then = next;
+                    }
+                }
+                continue;
+            }
+            // Only pending cadence work can write between ticks; other visits read the end.
+            let wanted = then == Then::Write;
+            let cadence = wanted && !reading_end_by(now);
             if wanted && !cadence {
                 tracing::debug!(
                     group = self.handoff.group,
@@ -512,19 +734,225 @@ impl<S: Store> Supervisor<S> {
                     "a cadence Progress write not made: among the reads near the end of the Item"
                 );
             }
-            while tick <= now {
-                tick += CADENCE;
-            }
             // Spaced from when this visit began, so a visit that learns nothing never spins.
             not_before = now + END_RECHECK;
-            let Continue(next) = self.visit(cadence).await else {
+            let Continue(next) = self.visit(cadence, then == Then::Finish).await else {
                 return;
             };
             // Only after a visit that found a write due without asking first, never after one
             // that asked: no visit that learns nothing comes at once.
-            then = next;
+            then = match next {
+                Visit::Next(next) => next,
+                Visit::Reconcile => {
+                    reconcile = true;
+                    event_due = Some(self.clock.now());
+                    Then::Wait
+                }
+            };
             if then != Then::Wait {
                 not_before = now;
+            }
+        }
+    }
+
+    /// Revalidate the exact stream and read playback after every turn acquisition, including
+    /// after an out-of-turn identity check. A replacement stops this supervisor in active().
+    async fn takeover_read(
+        &self,
+        due: bool,
+    ) -> ControlFlow<(), Option<(super::Turn, GroupHandoff, Instant, Option<sonos::Playback>)>>
+    {
+        let group = &self.handoff.group;
+        let turn = self.turns.of(group);
+        let Ok(held) = turn
+            .take(group, CONTROL_TURN_TIME, "a Takeover check not made")
+            .await
+        else {
+            self.skipped(due, "the Group was busy");
+            return Continue(None);
+        };
+        let Some(found) = self.active().await? else {
+            self.skipped(due, "storage failed");
+            return Continue(None);
+        };
+        let at = self.clock.now();
+        let playback = self
+            .controls
+            .playback(group, &mut Budget(GROUP_TIME))
+            .await
+            .ok();
+        Continue(Some((held, found, at, playback)))
+    }
+
+    /// Reads topology before the turn, then reconciles current playback under the turn.
+    /// Notification payloads never identify which Handoff ends; stale snapshots are harmless.
+    /// `first_finish`: the first Finished write, found due without asking first, is made now
+    /// if the Group is still found stopped there; other pending Finished retries wait for a
+    /// `cadence` tick.
+    async fn event(&self, cadence: bool, first_finish: bool) -> ControlFlow<(), (bool, Then)> {
+        if self.known().finalized {
+            return self.end_takeover().await;
+        }
+        let group = &self.handoff.group;
+        let due = cadence && self.known().last.playing.is_some();
+        let finishing = cadence || first_finish;
+        // Topology and identity checks do not hold the Group's turn. A failed or incomplete
+        // read is no verdict: playback is still reconciled, and the hint is retried.
+        let (retry, groups) =
+            match tokio::time::timeout(GROUP_TIME, self.controls.sonos.topology()).await {
+                Ok(Ok((groups, true))) => (false, groups),
+                Ok(Ok((_, false))) => {
+                    tracing::warn!(group, "an incomplete Sonos event topology is no verdict");
+                    (true, Vec::new())
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(group, %error, "cannot reconcile Sonos event topology");
+                    (true, Vec::new())
+                }
+                Err(_) => {
+                    tracing::warn!(group, "Sonos event topology timed out");
+                    (true, Vec::new())
+                }
+            };
+        let current = groups.iter().find(|current| current.id == *group);
+        // Confirmed before any await, so a replacement winning the turn honors it.
+        let regrouped = {
+            let mut known = self.known();
+            if known.members.is_none()
+                && let Some(current) = current
+            {
+                let members = current.members.iter().map(|member| member.id.clone());
+                known.members = Some(members.collect());
+            }
+            let regrouped = !groups.is_empty()
+                && current.is_none_or(|current| {
+                    known
+                        .members
+                        .as_ref()
+                        .is_some_and(|members| members_changed(members, current))
+                });
+            known.regrouped |= regrouped;
+            known.regrouped
+        };
+        let Some(before) = self.active().await? else {
+            self.skipped(due, "storage failed");
+            return Continue((true, Then::Wait));
+        };
+        // A pending Finished is retried at cadence ticks only, never on unrelated hints (its
+        // first attempt is made at once); confirmed Takeover still makes its final attempt.
+        let needs_check = regrouped || {
+            let known = self.known();
+            cadence && known.last.playing.is_some()
+                || finishing && matches!(known.ending, Some(Ending::Finish { .. }))
+        };
+        let mut checked = if needs_check {
+            Some(
+                self.controls
+                    .check(&before.active, Wanted::No, &mut Budget(CHECK_TIME))
+                    .await
+                    .acting,
+            )
+        } else {
+            None
+        };
+        if matches!(checked, Some(Acting::Revoked)) {
+            return Break(());
+        }
+        let Some((turn, mut found, mut at, mut playback)) = self.takeover_read(due).await? else {
+            return Continue((true, Then::Wait));
+        };
+        let mut held = Some(turn);
+        let mut changed_source = self.foreign(playback.as_ref());
+        if changed_source && checked.is_none() {
+            // A source hint that really changed needs a key check, but never while holding
+            // the turn. Re-read playback after reacquiring it: a control may have restored it.
+            drop(held.take());
+            checked = Some(
+                self.controls
+                    .check(&before.active, Wanted::No, &mut Budget(CHECK_TIME))
+                    .await
+                    .acting,
+            );
+            if matches!(checked, Some(Acting::Revoked)) {
+                return Break(());
+            }
+            let Some((turn, current, current_at, current_playback)) =
+                self.takeover_read(due).await?
+            else {
+                return Continue((true, Then::Wait));
+            };
+            held = Some(turn);
+            found = current;
+            at = current_at;
+            playback = current_playback;
+            // The foreign source read is evidence until this exact stream is seen again (here
+            // or by a control meanwhile): an empty or failed re-read is no restoration.
+            // `found` revalidated the Handoff.
+            changed_source = self.foreign(playback.as_ref());
+        }
+        if !regrouped && !changed_source {
+            let Some(playback) = playback else {
+                self.skipped(due, "the Group did not tell what it plays");
+                return Continue((true, Then::Wait));
+            };
+            if !plays_stream(&playback, &self.stream) {
+                self.empty_source(at, cadence);
+                return Continue((retry, Then::Wait));
+            }
+            return self
+                .observed(&found, &playback, at, cadence, checked, finishing)
+                .await
+                .map_continue(|next| (retry, next));
+        }
+        let (position, length, ending) = {
+            let known = self.known();
+            (known.position, known.length, known.ending)
+        };
+        if !matches!(ending, Some(Ending::Store)) {
+            let finished = match ending {
+                Some(Ending::Finish { update, .. }) => Some(update),
+                None | Some(Ending::Store) => None,
+            };
+            // Regrouping can leave the old coordinator reading the old stream reliably.
+            let exact = playback
+                .as_ref()
+                .filter(|playback| plays_stream(playback, &self.stream));
+            if let Some(update) = takeover_progress(finished, exact, Some(position), length)
+                && let Some(acting) = checked
+            {
+                match self.write(&found, acting, update, "Takeover").await {
+                    Wrote::Revoked => return Break(()),
+                    Wrote::Not if update.is_finished() => {
+                        tracing::error!(
+                            group,
+                            user_id = found.active.handoff.started_by.user_id,
+                            library_item = found.active.handoff.library_item,
+                            episode = found.active.handoff.episode,
+                            position = update.current_time(),
+                            finished = update.is_finished(),
+                            "Finished at the end of a Handoff's Item was never written: lost on Takeover"
+                        );
+                    }
+                    Wrote::Written | Wrote::Not => {}
+                }
+            }
+        }
+        self.known().finalized = true;
+        let _held = held;
+        self.end_takeover().await
+    }
+
+    /// Removes this exact stream's Handoff once Takeover's final Progress was attempted; a
+    /// storage failure is retried by the next reconciliation, without reading or writing again.
+    async fn end_takeover(&self) -> ControlFlow<(), (bool, Then)> {
+        match self.controls.store.end_handoff(&self.stream).await {
+            Ok(_) => {
+                tracing::info!(group = self.handoff.group, "Handoff ended by Takeover");
+                Break(())
+            }
+            Err(error) => {
+                self.storage_failed("end a Handoff on Takeover", &error);
+                Continue((true, Then::Wait))
             }
         }
     }
@@ -554,13 +982,13 @@ impl<S: Store> Supervisor<S> {
     /// having played to the end of the Item ([`played_to_end`]), gets Progress at the end
     /// written Finished, and the Handoff ends; on a visit that didn't check the key first,
     /// that write is left pending for the next visit, which comes at once ([`Then::Finish`]).
-    /// One still stopped there, not seen playing since, gets what is left of that done, as it
-    /// is once the visit holds the turn. A Group paused, stopped elsewhere, or playing
-    /// something else gets nothing written; what was left of the end is dropped once it is
-    /// seen playing or paused on the Handoff's stream, or on something else, and kept while it
-    /// is between states. Updates what was last seen of the Group, unless the visit learned
-    /// nothing; breaks once the Handoff ended.
-    async fn visit(&self, cadence: bool) -> ControlFlow<(), Then> {
+    /// One still stopped there, not seen playing since, gets what is left of that done.
+    /// A foreign URI requests reconciliation. An empty URI clears the sighting but preserves
+    /// a known Finished for a later Takeover or return to the old stream; neither missing
+    /// URI nor discovery alone proves Takeover. Updates sightings only for old-stream reads
+    /// in a known playing/paused/stopped state; breaks once the Handoff ended. `first_finish`
+    /// as for [`Self::event`].
+    async fn visit(&self, cadence: bool, first_finish: bool) -> ControlFlow<(), Visit> {
         let group = self.handoff.group.as_str();
         let Known { ending, last, .. } = *self.known();
         // A cadence write is due: logged when it is skipped.
@@ -572,7 +1000,7 @@ impl<S: Store> Supervisor<S> {
         let checked = if due || matches!(ending, Some(Ending::Finish { .. })) {
             let Some(found) = self.active().await? else {
                 self.skipped(due, "storage failed");
-                return Continue(Then::Wait);
+                return Continue(Visit::Next(Then::Wait));
             };
             let mut time = Budget(CHECK_TIME);
             let checked = self
@@ -590,33 +1018,73 @@ impl<S: Store> Supervisor<S> {
         let not_done = "a supervision visit not made";
         let Ok(_turn) = turn.take(group, CONTROL_TURN_TIME, not_done).await else {
             self.skipped(due, "the Group was busy");
-            return Continue(Then::Wait);
+            return Continue(Visit::Next(Then::Wait));
         };
         // A start or control may have come first.
         let Some(found) = self.active().await? else {
             self.skipped(due, "storage failed");
-            return Continue(Then::Wait);
+            return Continue(Visit::Next(Then::Wait));
         };
         // Where the Group is when asked.
         let at = self.clock.now();
         let Ok(playback) = self.controls.playback(group, &mut Budget(GROUP_TIME)).await else {
             self.skipped(due, "the Group did not tell what it plays");
-            return Continue(Then::Wait);
+            return Continue(Visit::Next(Then::Wait));
         };
-        if !plays_stream(&playback, &self.stream) {
-            tracing::debug!(
+        // Kept for the reconciliation, which may read the Group empty by then.
+        if self.foreign(Some(&playback)) {
+            tracing::warn!(
                 group,
-                "a supervised Group plays something other than its Handoff"
+                "a supervision read found a foreign source; reconciling Takeover"
             );
-            self.drop_ending("the Group plays something other than the Handoff");
-            self.saw(at, None);
-            return Continue(Then::Wait);
+            return Continue(Visit::Reconcile);
         }
+        if !plays_stream(&playback, &self.stream) {
+            self.empty_source(at, cadence);
+            return Continue(Visit::Next(Then::Wait));
+        }
+        self.observed(
+            &found,
+            &playback,
+            at,
+            cadence,
+            checked,
+            cadence || first_finish,
+        )
+        .await
+        .map_continue(Visit::Next)
+    }
+
+    /// No source is positive evidence of neither playback nor Takeover. Preserve an already
+    /// known Finished, but stop scheduling writes from an obsolete playing sighting.
+    fn empty_source(&self, at: Instant, cadence: bool) {
+        let due = cadence && self.known().last.playing.is_some();
+        self.saw(at, None);
+        self.skipped(due, "the Group tells no source");
+    }
+
+    /// Applies a successful old-stream read while the caller still holds the Group's turn.
+    /// A pending Finished write is made only when `finishing`: at a cadence tick, or as its
+    /// first attempt; a key check made for anything else never spends a retry.
+    async fn observed(
+        &self,
+        found: &GroupHandoff,
+        playback: &sonos::Playback,
+        at: Instant,
+        cadence: bool,
+        checked: Option<Acting<'_>>,
+        finishing: bool,
+    ) -> ControlFlow<(), Then> {
+        let group = self.handoff.group.as_str();
+        let due = cadence && self.known().last.playing.is_some();
         let length = {
             let mut known = self.known();
-            known.length = known.length.or_else(|| told_length(&playback));
+            known.length = known.length.or_else(|| told_length(playback));
             known.length
         };
+        if let Some(position) = reliable_position(playback) {
+            self.known().position = position;
+        }
         match playback.state {
             sonos::TransportState::Playing => {
                 self.drop_ending("the Group plays the Handoff again");
@@ -628,8 +1096,7 @@ impl<S: Store> Supervisor<S> {
                 match (cadence, checked) {
                     (true, Some(acting)) => {
                         let update = ProgressUpdate::at(position.as_secs_f64(), length);
-                        if let Wrote::Revoked = self.write(&found, acting, update, "cadence").await
-                        {
+                        if let Wrote::Revoked = self.write(found, acting, update, "cadence").await {
                             return Break(());
                         }
                     }
@@ -650,9 +1117,9 @@ impl<S: Store> Supervisor<S> {
                     // Group playing while the visit waited dropped it.
                     let ending = self.known().ending;
                     match (ending, checked) {
-                        (Some(Ending::Store), _) => self.end(&found).await?,
-                        (Some(Ending::Finish { update, attempt }), Some(acting)) => {
-                            self.finish(&found, acting, update, attempt).await?;
+                        (Some(Ending::Store), _) => self.end(found).await?,
+                        (Some(Ending::Finish { update, attempt }), Some(acting)) if finishing => {
+                            self.finish(found, acting, update, attempt).await?;
                         }
                         _ => {}
                     }
@@ -662,7 +1129,7 @@ impl<S: Store> Supervisor<S> {
                 // or a control, either dropped it.
                 match (played_to_end(previous, at, length), checked) {
                     (Some(update), Some(acting)) => {
-                        self.finish(&found, acting, update, 1).await?;
+                        self.finish(found, acting, update, 1).await?;
                     }
                     (Some(update), None) => {
                         self.known().ending = Some(Ending::Finish { update, attempt: 1 });
@@ -843,6 +1310,16 @@ impl<S: Store> Supervisor<S> {
         self.controls
             .write_progress(&found.active, acting, update, cause, &mut time)
             .await
+    }
+
+    /// Applies a read of what the Group plays to the Takeover evidence and returns it: a
+    /// foreign source sets it, this exact stream clears it, an empty or failed read keeps it.
+    fn foreign(&self, playback: Option<&sonos::Playback>) -> bool {
+        let mut known = self.known();
+        if let Some(foreign) = playback.and_then(|playback| sighting(playback, &self.stream)) {
+            known.foreign = foreign;
+        }
+        known.foreign
     }
 
     fn known(&self) -> MutexGuard<'_, Known> {

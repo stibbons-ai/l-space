@@ -545,11 +545,15 @@ pub enum ApiError {
     #[error("item_not_playable")]
     ItemNotPlayable,
     /// The Group has no active Handoff to control, or plays something other than its
-    /// Handoff's stream (switched in the Sonos app, for example: what is a Takeover once
-    /// detected, #20, so the Handoff isn't ended yet). No control was sent to the Group and no
-    /// Progress written; a Handoff it still has goes on, except after a forward skip that
-    /// needed the Item's length: if the Library Server rejected the starter's key there, or it
-    /// now acts for another user, the key was revoked, which ended the Handoff (see [`skip_group`]).
+    /// Handoff's stream, including when it reports no URI, or its Handoff's Takeover already
+    /// attempted final Progress and only its removal remains. This control wrote no Progress.
+    /// Usually no control was sent, but a skip verifies the Group still plays the Handoff only
+    /// after its Seek: refused then, that Seek may already have applied to whatever the Group
+    /// plays now, and its target is never credited to the Handoff. Do not retry it as if it
+    /// had not acted. Reconciliation ends the Handoff only with positive foreign
+    /// source or membership/coordinator evidence; an empty URI alone may retain it indefinitely.
+    /// A forward skip that needed the Item's length can also have revoked its starter's key,
+    /// ending the Handoff (see [`skip_group`]).
     #[error("no_handoff")]
     NoHandoff,
     /// A forward skip was refused because neither the Group nor the Library Server knows the

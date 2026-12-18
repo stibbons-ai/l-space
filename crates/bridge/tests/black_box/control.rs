@@ -16,7 +16,7 @@ use test_support::bridge::{
     LIBRARY_SERVER_UNREACHABLE, NO_HANDOFF, SESSION_INVALID, TestBridge, home_with_sonos_toml,
     output_contains,
 };
-use test_support::eventually;
+use test_support::{WITHIN, eventually};
 
 use crate::forwarder::Forwarder;
 use crate::library_proxy::LibraryProxy;
@@ -100,6 +100,16 @@ impl Setup {
     async fn progress(&self, user: &AbsUser, item: &ItemId) -> Option<f64> {
         let progress = self.abs.item_progress(user, item).await;
         progress.map(|(current_time, _)| current_time)
+    }
+
+    /// Waits until `user`'s Progress in `item` is `current_time`: a Takeover's final write the
+    /// Bridge could not confirm in time may still land.
+    async fn wait_for_progress(&self, user: &AbsUser, item: &ItemId, current_time: f64) {
+        let what = format!("Progress never became {current_time}");
+        eventually(&what, WITHIN, async || {
+            self.progress(user, item).await == Some(current_time)
+        })
+        .await;
     }
 
     /// Records `user`'s Progress in `item` in Audiobookshelf, `current_time` seconds in and not
@@ -545,8 +555,12 @@ async fn a_group_without_a_handoff_or_playing_something_else_is_not_controlled()
     assert_eq!(setup.playback_controls(&setup.office), Vec::<String>::new());
 
     // Kitchen's Handoff was replaced by something played from the Sonos app.
-    let handoff = setup.start(&episode, &setup.kitchen).await;
+    setup.start(&episode, &setup.kitchen).await;
     setup.clock.advance(seconds(60));
+    // Establish a reliable final position, rather than depending on initial event timing.
+    api.pause_group(&setup.bobs, setup.kitchen.uuid()).await;
+    api.resume_group(&setup.bobs, setup.kitchen.uuid()).await;
+    setup.set_progress(&setup.alice, &episode, 25.0).await;
     setup
         .household
         .play(&setup.kitchen, FakeTrack::new("Radio", seconds(3600)));
@@ -561,11 +575,34 @@ async fn a_group_without_a_handoff_or_playing_something_else_is_not_controlled()
     }
     assert_eq!(setup.playback_controls(&setup.kitchen), before);
     assert_eq!(setup.household.transport_state(&setup.kitchen), "PLAYING");
-    // Nothing written, and the Handoff isn't ended here.
-    assert_eq!(setup.progress(&setup.alice, &episode).await, None);
-    assert_eq!(api.handoffs(&setup.bobs).await, [handoff]);
+    // Reconciliation (on the event, or on a refused control's read of the foreign source)
+    // ends the taken-over Handoff.
+    eventually(
+        "the taken-over Handoff stayed active",
+        seconds(10),
+        async || api.handoffs(&setup.bobs).await.is_empty(),
+    )
+    .await;
+    setup.wait_for_progress(&setup.alice, &episode, 60.0).await;
 
-    // A Group the stream of another Group's Handoff plays on is not that Handoff's.
+    // A Group playing the stream of another Group's Handoff is not playing its own: every
+    // control is refused and nothing is sent to Kitchen. Notifications are held from before
+    // that Handoff starts; once its supervisor's first reconciliation read Kitchen, only its
+    // 30-second cadence would wake it, but the refused controls' read of the foreign stream
+    // does: Kitchen's Handoff ends with its last reliable position, and Office's, whose
+    // stream that is, stays.
+    setup.household.drop_notifications(true);
+    let episode = setup.episode(2);
+    let read = "AVTransport#GetTransportInfo";
+    let reads = setup.asked(&setup.kitchen, read);
+    setup.start(&episode, &setup.kitchen).await;
+    setup
+        .wait_until_asked(&setup.kitchen, read, reads, seconds(10))
+        .await;
+    setup.clock.advance(seconds(60));
+    api.pause_group(&setup.bobs, setup.kitchen.uuid()).await;
+    api.resume_group(&setup.bobs, setup.kitchen.uuid()).await;
+    setup.set_progress(&setup.alice, &episode, 25.0).await;
     let other = setup.start(&setup.episode(1), &setup.office).await;
     let office_stream = setup.household.uri(&setup.office).unwrap();
     setup.household.play(
@@ -575,13 +612,25 @@ async fn a_group_without_a_handoff_or_playing_something_else_is_not_controlled()
             ..FakeTrack::new("Episode 2", seconds(900))
         },
     );
-    assert_eq!(
-        api.control_error(&setup.bobs, setup.kitchen.uuid(), GroupControl::Pause)
-            .await,
-        NO_HANDOFF
-    );
-    assert_eq!(api.handoffs(&setup.bobs).await.len(), 2);
+    let before = setup.playback_controls(&setup.kitchen);
+    for control in HANDOFF_CONTROLS {
+        assert_eq!(
+            api.control_error(&setup.bobs, setup.kitchen.uuid(), control)
+                .await,
+            NO_HANDOFF,
+            "{control:?}"
+        );
+    }
+    assert_eq!(setup.playback_controls(&setup.kitchen), before);
+    eventually(
+        "the taken-over Handoff stayed active",
+        seconds(10),
+        async || api.handoffs(&setup.bobs).await.len() == 1,
+    )
+    .await;
+    setup.wait_for_progress(&setup.alice, &episode, 60.0).await;
     assert_eq!(other.group, setup.office.uuid());
+    assert_eq!(api.handoffs(&setup.bobs).await, [other]);
 }
 
 #[tokio::test]
@@ -1331,7 +1380,27 @@ async fn a_controls_calls_to_the_group_share_one_time_limit() {
     let setup = setup().await;
     let api = setup.bridge.api();
     let episode = setup.episode(0);
+    // Nothing but this control may hold Kitchen's turn while it is timed: every callback lease
+    // (AVTransport and ZoneGroupTopology of the three players) exists before the start, and
+    // later callbacks are dropped, so neither a new lease nor a NOTIFY wakes the supervisor.
+    eventually("callback leases never established", WITHIN, async || {
+        setup.household.subscriptions().len() == 6
+    })
+    .await;
+    setup.household.drop_notifications(true);
+    let reads = setup.asked(&setup.kitchen, "AVTransport#GetPositionInfo");
     setup.start(&episode, &setup.kitchen).await;
+    // The supervisor's initial reconcile reads Kitchen (a start alone reads no position); a
+    // same-volume set then takes Kitchen's turn only after that reconcile released it.
+    setup
+        .wait_until_asked(&setup.kitchen, "AVTransport#GetPositionInfo", reads, WITHIN)
+        .await;
+    let volume = setup.household.volume(&setup.kitchen);
+    assert_eq!(
+        api.set_group_volume(&setup.bobs, setup.kitchen.uuid(), volume)
+            .await,
+        volume
+    );
     setup.clock.advance(seconds(60));
     // Each call alone answers well within the 4 seconds a control has for the Group (a fresh
     // 4 seconds per call would pass each), but a forward skip's three (read, read again after
@@ -1363,12 +1432,26 @@ async fn a_forward_skip_acts_only_if_the_group_still_plays_the_handoff_after_the
     let setup = setup_on(Arc::clone(&abs), &forwarder.url()).await;
     let api = setup.bridge.api();
     let episode = setup.episode(0);
+    // Notifications are held until released below; once the supervisor's first
+    // reconciliation read Kitchen, only its 30-second cadence would wake it.
+    setup.household.drop_notifications(true);
+    let read = "AVTransport#GetTransportInfo";
+    let reads = setup.asked(&setup.kitchen, read);
     setup.start(&episode, &setup.kitchen).await;
+    setup
+        .wait_until_asked(&setup.kitchen, read, reads, seconds(10))
+        .await;
     setup.clock.advance(seconds(60));
+    // Establish a reliable final position independent of initial snapshot timing.
+    api.pause_group(&setup.bobs, setup.kitchen.uuid()).await;
+    setup.set_progress(&setup.alice, &episode, 25.0).await;
     // A slow Library Server: the Group changes while the Bridge waits for the Item's length.
-    // Each skip on fresh connections, so none reuses one already through the delay.
+    // Only that lookup is held, and the Group changes once it reached the Library Server: after
+    // the skip's first read, before its read after the length. Nothing later is held.
+    let lookup = format!("GET /api/items/{}?", episode.library_item);
     let skip_while = async |change: &dyn Fn()| {
-        forwarder.delay_by(seconds(2)).await;
+        forwarder.record_requests().await;
+        forwarder.delay_next_request(lookup.clone(), seconds(2));
         let (skipped, ()) = tokio::join!(
             api.control_error(
                 &setup.bobs,
@@ -1376,7 +1459,10 @@ async fn a_forward_skip_acts_only_if_the_group_still_plays_the_handoff_after_the
                 GroupControl::Skip(Skip::Forward30)
             ),
             async {
-                tokio::time::sleep(seconds(1)).await;
+                eventually("the skip never asked for the length", WITHIN, async || {
+                    forwarder.requests().contains(&lookup)
+                })
+                .await;
                 change();
             },
         );
@@ -1392,6 +1478,9 @@ async fn a_forward_skip_acts_only_if_the_group_still_plays_the_handoff_after_the
     };
     assert_eq!(skip_while(&failing).await, GROUP_FAILED);
     setup.household.set_fault(&setup.kitchen, Fault::None);
+    // A failed read is no Takeover evidence: refusing the control ended nothing.
+    assert_eq!(api.handoffs(&setup.bobs).await.len(), 1);
+    assert_eq!(setup.progress(&setup.alice, &episode).await, Some(25.0));
 
     // It is made to play something else.
     let radio = || {
@@ -1400,10 +1489,16 @@ async fn a_forward_skip_acts_only_if_the_group_still_plays_the_handoff_after_the
     };
     assert_eq!(skip_while(&radio).await, NO_HANDOFF);
 
-    // Neither was skipped or written; the Handoff isn't ended.
+    // Neither was skipped. The skip's read of something else, with no notification, ends the
+    // taken-over Handoff with its last reliable position (not the failed read before it).
     assert_eq!(setup.playback_controls(&setup.kitchen), before);
-    assert_eq!(setup.progress(&setup.alice, &episode).await, None);
-    assert_eq!(api.handoffs(&setup.bobs).await.len(), 1);
+    eventually(
+        "the taken-over Handoff stayed active",
+        seconds(10),
+        async || api.handoffs(&setup.bobs).await.is_empty(),
+    )
+    .await;
+    setup.wait_for_progress(&setup.alice, &episode, 60.0).await;
 }
 
 #[tokio::test]

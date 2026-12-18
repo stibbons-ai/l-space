@@ -29,7 +29,7 @@ pub enum Malformed {
     Missing(&'static str),
 }
 
-fn parse(text: &str) -> Result<Document<'_>, Malformed> {
+pub(crate) fn parse(text: &str) -> Result<Document<'_>, Malformed> {
     let options = ParsingOptions {
         nodes_limit: MAX_NODES,
         ..ParsingOptions::default()
@@ -104,7 +104,11 @@ pub(crate) struct ZoneMember {
 /// as is a `ZoneGroup` whose coordinator an earlier one has, and every one after the first
 /// [`ssdp::MAX_PLAYERS`]: a household has no more, and each costs calls to its coordinator.
 /// `Satellite` elements (bonded home theatre speakers on current firmware) are not members.
-pub(crate) fn zone_groups(state: &str) -> Result<Vec<ZoneGroup>, Malformed> {
+/// A member repeated within its Group is kept once, at its first place; a repeat telling it
+/// differently contradicts the first and counts as left out.
+/// Also returns whether nothing was left out: only then does a Group's absence or a smaller
+/// membership say anything about the household.
+pub(crate) fn zone_groups(state: &str) -> Result<(Vec<ZoneGroup>, bool), Malformed> {
     let document = parse(state)?;
     let groups_root = document
         .descendants()
@@ -112,6 +116,7 @@ pub(crate) fn zone_groups(state: &str) -> Result<Vec<ZoneGroup>, Malformed> {
         .ok_or(Malformed::Missing("ZoneGroups"))?;
     let mut groups: Vec<ZoneGroup> = Vec::new();
     let (mut skipped_groups, mut skipped_members, mut duplicates, mut excess) = (0, 0, 0, 0);
+    let mut contradictory = 0;
     for group in groups_root
         .children()
         .filter(|node| node.has_tag_name("ZoneGroup"))
@@ -128,13 +133,24 @@ pub(crate) fn zone_groups(state: &str) -> Result<Vec<ZoneGroup>, Malformed> {
             excess += 1;
             continue;
         }
-        let mut members = Vec::new();
+        let mut members: Vec<ZoneMember> = Vec::new();
+        let mut places = std::collections::HashMap::new();
         for member in group
             .children()
             .filter(|node| node.has_tag_name("ZoneGroupMember"))
         {
             match zone_member(member) {
-                Some(member) => members.push(member),
+                Some(member) => match places.get(&member.uuid) {
+                    Some(&first) => {
+                        if members[first] != member {
+                            contradictory += 1;
+                        }
+                    }
+                    None => {
+                        places.insert(member.uuid.clone(), members.len());
+                        members.push(member);
+                    }
+                },
                 None => skipped_members += 1,
             }
         }
@@ -143,16 +159,18 @@ pub(crate) fn zone_groups(state: &str) -> Result<Vec<ZoneGroup>, Malformed> {
             members,
         });
     }
-    if skipped_groups + skipped_members + duplicates + excess > 0 {
+    let complete = skipped_groups + skipped_members + duplicates + contradictory + excess == 0;
+    if !complete {
         tracing::warn!(
             skipped_groups,
             skipped_members,
             duplicates,
+            contradictory,
             excess,
-            "left out Groups and members of a Group topology: without a Sonos player UUID, with a coordinator already listed, or past the most Groups kept"
+            "left out Groups and members of a Group topology: without a Sonos player UUID, with a coordinator already listed, repeating a member differently, or past the most Groups kept"
         );
     }
-    Ok(groups)
+    Ok((groups, complete))
 }
 
 fn zone_member(member: Node) -> Option<ZoneMember> {
@@ -300,26 +318,29 @@ mod tests {
 
         assert_eq!(
             zone_groups(state).unwrap(),
-            [
-                ZoneGroup {
-                    coordinator: "RINCON_BEAM".into(),
-                    members: vec![
-                        member("RINCON_BEAM", "Daniels Zimmer", true),
-                        member("RINCON_SR", "Daniels Zimmer", false),
-                    ],
-                },
-                ZoneGroup {
-                    coordinator: "RINCON_K".into(),
-                    members: vec![
-                        member("RINCON_B", "Bath", true),
-                        member("RINCON_K", "Kitchen", true),
-                    ],
-                },
-                ZoneGroup {
-                    coordinator: "RINCON_BOOST".into(),
-                    members: vec![member("RINCON_BOOST", "BOOST", false)],
-                },
-            ]
+            (
+                vec![
+                    ZoneGroup {
+                        coordinator: "RINCON_BEAM".into(),
+                        members: vec![
+                            member("RINCON_BEAM", "Daniels Zimmer", true),
+                            member("RINCON_SR", "Daniels Zimmer", false),
+                        ],
+                    },
+                    ZoneGroup {
+                        coordinator: "RINCON_K".into(),
+                        members: vec![
+                            member("RINCON_B", "Bath", true),
+                            member("RINCON_K", "Kitchen", true),
+                        ],
+                    },
+                    ZoneGroup {
+                        coordinator: "RINCON_BOOST".into(),
+                        members: vec![member("RINCON_BOOST", "BOOST", false)],
+                    },
+                ],
+                true
+            )
         );
     }
 
@@ -328,10 +349,13 @@ mod tests {
         let state = r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_A" ID="x"><ZoneGroupMember UUID="RINCON_A" ZoneName="Office"/></ZoneGroup></ZoneGroups>"#;
         assert_eq!(
             zone_groups(state).unwrap(),
-            [ZoneGroup {
-                coordinator: "RINCON_A".into(),
-                members: vec![member("RINCON_A", "Office", true)],
-            }]
+            (
+                vec![ZoneGroup {
+                    coordinator: "RINCON_A".into(),
+                    members: vec![member("RINCON_A", "Office", true)],
+                }],
+                true
+            )
         );
     }
 
@@ -344,10 +368,68 @@ mod tests {
           </ZoneGroups>"#;
         assert_eq!(
             zone_groups(state).unwrap(),
-            [ZoneGroup {
-                coordinator: "RINCON_B".into(),
-                members: Vec::new(),
-            }]
+            (
+                vec![ZoneGroup {
+                    coordinator: "RINCON_B".into(),
+                    members: Vec::new(),
+                }],
+                false
+            )
+        );
+    }
+
+    /// One malformed member UUID beside a valid Group: the Group is kept, smaller, and the
+    /// topology is marked incomplete; so is one whose coordinator is malformed.
+    #[test]
+    fn a_topology_leaving_anything_out_is_incomplete() {
+        let member = r#"<ZoneGroups>
+            <ZoneGroup Coordinator="RINCON_K"><ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/><ZoneGroupMember UUID="RINCON_B!" ZoneName="Bedroom"/></ZoneGroup>
+            <ZoneGroup Coordinator="RINCON_O"><ZoneGroupMember UUID="RINCON_O" ZoneName="Office"/></ZoneGroup>
+          </ZoneGroups>"#;
+        let (groups, complete) = zone_groups(member).unwrap();
+        assert!(!complete);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].members.len(), 1);
+        let coordinator = r#"<ZoneGroups>
+            <ZoneGroup Coordinator="RINCON_K!"><ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/></ZoneGroup>
+            <ZoneGroup Coordinator="RINCON_O"><ZoneGroupMember UUID="RINCON_O" ZoneName="Office"/></ZoneGroup>
+          </ZoneGroups>"#;
+        let (groups, complete) = zone_groups(coordinator).unwrap();
+        assert!(!complete);
+        assert_eq!(groups.len(), 1);
+    }
+
+    /// A member repeated as itself is kept once, in its first place, and the topology stays
+    /// complete; repeated differently, the first is kept but the topology is incomplete.
+    #[test]
+    fn a_repeated_member_is_kept_once_and_a_contradicting_one_is_incomplete() {
+        let repeated = r#"<ZoneGroups><ZoneGroup Coordinator="RINCON_K">
+            <ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/>
+            <ZoneGroupMember UUID="RINCON_B" ZoneName="Bath"/>
+            <ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/>
+          </ZoneGroup></ZoneGroups>"#;
+        let kitchen_and_bath = vec![ZoneGroup {
+            coordinator: "RINCON_K".into(),
+            members: vec![
+                member("RINCON_K", "Kitchen", true),
+                member("RINCON_B", "Bath", true),
+            ],
+        }];
+        assert_eq!(
+            zone_groups(repeated).unwrap(),
+            (kitchen_and_bath.clone(), true)
+        );
+        let contradicting = repeated.replacen(
+            r#"<ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen"/>
+          </ZoneGroup>"#,
+            r#"<ZoneGroupMember UUID="RINCON_K" ZoneName="Kitchen" Invisible="1"/>
+          </ZoneGroup>"#,
+            1,
+        );
+        assert_ne!(contradicting, repeated);
+        assert_eq!(
+            zone_groups(&contradicting).unwrap(),
+            (kitchen_and_bath, false)
         );
     }
 
@@ -365,7 +447,8 @@ mod tests {
         }
         state.push_str("</ZoneGroups>");
 
-        let groups = zone_groups(&state).unwrap();
+        let (groups, complete) = zone_groups(&state).unwrap();
+        assert!(!complete);
         assert_eq!(groups.len(), ssdp::MAX_PLAYERS);
         assert_eq!(groups[0].members, [member("RINCON_A", "A", true)]);
         let coordinators: std::collections::BTreeSet<_> =
