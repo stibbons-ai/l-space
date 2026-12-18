@@ -1570,10 +1570,9 @@ async fn takeover_source_writes_only_old_stream_progress_and_revokes_its_url() {
             .all(|handoff| handoff.group != setup.kitchen.uuid())
     })
     .await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
     assert_eq!(setup.progress(&setup.bob, &episode).await, None);
     assert_eq!(setup.progress(&setup.alice, &other_item).await, None);
     assert_eq!(setup.handoffs().await, 1);
@@ -1673,10 +1672,9 @@ async fn takeover_initial_reconcile_detects_regroup_after_play_before_start_fini
     let (_, ()) = tokio::join!(start, regroup);
     let stream = setup.household.fetched(&setup.kitchen).await.uri;
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((60.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (60.0, false))
+        .await;
     assert_eq!(
         reqwest::get(&stream).await.unwrap().status(),
         reqwest::StatusCode::NOT_FOUND
@@ -1758,10 +1756,9 @@ async fn takeover_membership_change_ends_only_the_affected_group() {
         },
     )
     .await;
-    assert_eq!(
-        setup.progress(&setup.alice, &setup.episode(0)).await,
-        Some((37.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &setup.episode(0), (37.0, false))
+        .await;
     assert_eq!(
         setup.progress(&setup.bob, &setup.episode(1)).await,
         Some((30.0, false))
@@ -1797,14 +1794,13 @@ async fn takeover_coordinator_disappearance_ends_both_affected_handoffs() {
     setup.advance(7).await;
     setup.household.join(&setup.kitchen, &setup.office);
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &setup.episode(0)).await,
-        Some((30.0, false))
-    );
-    assert_eq!(
-        setup.progress(&setup.bob, &setup.episode(1)).await,
-        Some((37.0, false))
-    );
+    // Either final write may land after the Bridge stopped waiting for it.
+    setup
+        .wait_for_progress(&setup.alice, &setup.episode(0), (30.0, false))
+        .await;
+    setup
+        .wait_for_progress(&setup.bob, &setup.episode(1), (37.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -1848,10 +1844,9 @@ async fn takeover_after_pause_keeps_the_recovered_post_pause_position() {
         FakeTrack::new("Radio", Duration::from_secs(3600)),
     );
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((37.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (37.0, false))
+        .await;
     assert_eq!(
         reqwest::get(&old_stream).await.unwrap().status(),
         reqwest::StatusCode::NOT_FOUND
@@ -1917,10 +1912,9 @@ async fn takeover_after_pause_without_a_reliable_position_keeps_the_cached_posit
         FakeTrack::new("Radio", Duration::from_secs(3600)),
     );
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
     assert_eq!(
         reqwest::get(&old_stream).await.unwrap().status(),
         reqwest::StatusCode::NOT_FOUND
@@ -1959,10 +1953,9 @@ async fn takeover_immediately_after_skip_keeps_the_seek_target() {
         FakeTrack::new("Radio", Duration::from_secs(3600)),
     );
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((60.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (60.0, false))
+        .await;
     assert_eq!(
         reqwest::get(&old_stream).await.unwrap().status(),
         reqwest::StatusCode::NOT_FOUND
@@ -2073,10 +2066,9 @@ async fn takeover_after_renewal_preserves_own_controls_and_replacement() {
         FakeTrack::new("External", Duration::from_secs(3600)),
     );
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((120.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (120.0, false))
+        .await;
     assert_eq!(
         setup.progress(&setup.bob, &setup.episode(1)).await,
         Some((30.0, false))
@@ -2187,10 +2179,9 @@ async fn takeover_subscription_failure_recovers_and_never_counts_as_a_source_cha
         .send().await.unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::OK);
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &setup.episode(0)).await,
-        Some((61.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &setup.episode(0), (61.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -2218,10 +2209,9 @@ async fn takeover_during_a_bridge_pause_is_not_suppressed() {
     };
     tokio::join!(pause, external);
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -2256,10 +2246,9 @@ async fn takeover_writes_progress_before_ending_and_ends_even_if_the_write_fails
             held.release().await;
         }
         setup.wait_until_no_handoff().await;
-        assert_eq!(
-            setup.progress(&setup.alice, &episode).await,
-            Some((30.0, false))
-        );
+        setup
+            .wait_for_progress(&setup.alice, &episode, (30.0, false))
+            .await;
         assert_eq!(proxy.progress_writes_failed(), usize::from(fail));
     }
 }
@@ -2291,10 +2280,9 @@ async fn takeover_failed_state_read_retries_without_ending_on_the_failure() {
     // Retry shares the next normal cadence; the failure itself preserved the Handoff.
     setup.advance(30).await;
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -2352,10 +2340,9 @@ async fn takeover_of_a_stopped_stream_retains_its_last_reliable_position() {
         .await;
     setup.household.join(&setup.office, &setup.kitchen);
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -2400,10 +2387,9 @@ async fn takeover_topology_read_failure_keeps_the_handoff_and_recovers() {
     setup.household.set_fault(&setup.office, Fault::None);
     setup.advance(30).await;
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((60.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (60.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -2439,10 +2425,9 @@ async fn takeover_slow_valid_identity_keeps_the_final_write_and_does_not_hold_co
         "identity check held the Group turn"
     );
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -2464,10 +2449,9 @@ async fn takeover_cadence_detects_a_lost_notification_even_while_transitioning()
         .set_transport_state(&setup.kitchen, "TRANSITIONING");
     setup.advance(30).await;
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -2493,10 +2477,9 @@ async fn takeover_cadence_detects_membership_and_coordinator_changes_without_not
         setup.advance(30).await;
         setup.wait_until_no_handoff().await;
         let expected = if coordinator { 30.0 } else { 60.0 };
-        assert_eq!(
-            setup.progress(&setup.alice, &episode).await,
-            Some((expected, false))
-        );
+        setup
+            .wait_for_progress(&setup.alice, &episode, (expected, false))
+            .await;
     }
 }
 
@@ -2522,10 +2505,13 @@ async fn takeover_preserves_a_due_finished_update_after_a_failed_write() {
         FakeTrack::new("External", Duration::from_secs(3600)),
     );
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &setup.episode(0)).await,
-        Some((EPISODE_DURATIONS[0], true))
-    );
+    setup
+        .wait_for_progress(
+            &setup.alice,
+            &setup.episode(0),
+            (EPISODE_DURATIONS[0], true),
+        )
+        .await;
 }
 
 #[tokio::test]
@@ -2544,10 +2530,9 @@ async fn takeover_after_stopped_resume_retains_the_last_reliable_position() {
         FakeTrack::new("External", Duration::from_secs(3600)),
     );
     setup.wait_until_no_handoff().await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -2795,10 +2780,9 @@ async fn takeover_after_a_skip_while_stopped_keeps_the_seek_target() {
     );
     setup.wait_until_no_handoff().await;
     assert_gone(&old_stream).await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -2818,10 +2802,9 @@ async fn takeover_by_a_regroup_is_finalized_by_a_replacement_that_wins_the_turn(
         replace_during_the_takeover_check(&proxy, &setup, regroup, async || {}).await;
     drop(identity);
     assert_gone(&old_stream).await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
     setup.advance(30).await;
     setup
         .wait_for_progress(&setup.bob, &setup.episode(1), (30.0, false))
@@ -2911,10 +2894,9 @@ async fn takeover_past_the_items_length(replaced: bool) {
         radio();
         setup.wait_until_no_handoff().await;
     }
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((605.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (605.0, false))
+        .await;
 }
 
 /// Alice's Handoff at 30 seconds on Kitchen, taken over by Radio while another connection
@@ -3091,10 +3073,9 @@ async fn regroup_then_replacement_on(unreadable: bool) {
     .await;
     drop((held, identity));
     assert_gone(&old_stream).await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -3133,10 +3114,9 @@ async fn takeover_by_regroup_while_playing_is_never_finished_when_a_replacement_
     let (identity, ()) =
         replace_during_the_takeover_check(&proxy, &setup, regroup, async || {}).await;
     drop(identity);
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((605.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (605.0, false))
+        .await;
 }
 
 /// Kitchen regroups while playing the old stream, cached at 30 seconds; Takeover waits for
@@ -3164,10 +3144,9 @@ async fn takeover_by_regroup_writes_the_fresh_position_when_a_replacement_wins()
     .await;
     drop(identity);
     assert_gone(&old_stream).await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((40.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (40.0, false))
+        .await;
     assert_bobs_handoff_listed(&setup).await;
 }
 
@@ -3186,10 +3165,9 @@ async fn takeover_by_a_member_leaving_under_the_same_coordinator() {
     setup.household.leave(&bedroom);
     setup.wait_until_no_handoff().await;
     assert_gone(&old_stream).await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 /// A topology read that never answers (Kitchen's held, Office hanging) is no verdict: the
@@ -3238,10 +3216,9 @@ async fn takeover_by_a_source_selected_without_a_track_ends_but_no_source_does_n
         .select_source(&setup.kitchen, "x-rincon-stream:RINCON_FAKE00000101400");
     setup.wait_until_no_handoff().await;
     assert_gone(&old_stream).await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 #[tokio::test]
@@ -3281,10 +3258,9 @@ async fn takeover_by_replacing_a_member_under_the_same_coordinator_ends_only_tha
     })
     .await;
     assert_gone(&old_stream).await;
-    assert_eq!(
-        setup.progress(&setup.alice, &setup.episode(0)).await,
-        Some((37.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &setup.episode(0), (37.0, false))
+        .await;
     setup.advance(23).await;
     setup
         .wait_for_progress(&setup.bob, &setup.episode(1), (60.0, false))
@@ -3385,10 +3361,9 @@ async fn takeover_ignores_an_incomplete_topology_until_a_complete_regroup() {
     setup.hint(2).await;
     setup.wait_until_no_handoff().await;
     assert_gone(&old_stream).await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 /// A start played by an incomplete topology (Bedroom, in Kitchen's Group, left out) takes no
@@ -3453,11 +3428,10 @@ async fn takeover_never_credits_a_seek_that_landed_on_a_foreign_source() {
     setup.hint(1).await;
     setup.wait_until_no_handoff().await;
     assert_gone(&stream).await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false)),
-        "Takeover credited the foreign Seek's target"
-    );
+    // Not the foreign Seek's target.
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 /// A hint finds Radio on Kitchen; while Alice's key is checked (the turn let go), Kitchen's
@@ -3483,10 +3457,9 @@ async fn takeover_evidence_survives_an_empty_read_during_the_identity_check() {
     identity.release();
     setup.wait_until_no_handoff().await;
     assert_gone(&stream).await;
-    assert_eq!(
-        setup.progress(&setup.alice, &episode).await,
-        Some((30.0, false))
-    );
+    setup
+        .wait_for_progress(&setup.alice, &episode, (30.0, false))
+        .await;
 }
 
 /// As above, but Kitchen plays the exact old stream again before the re-read: that restores

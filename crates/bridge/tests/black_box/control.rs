@@ -102,6 +102,16 @@ impl Setup {
         progress.map(|(current_time, _)| current_time)
     }
 
+    /// Waits until `user`'s Progress in `item` is `current_time`: a Takeover's final write the
+    /// Bridge could not confirm in time may still land.
+    async fn wait_for_progress(&self, user: &AbsUser, item: &ItemId, current_time: f64) {
+        let what = format!("Progress never became {current_time}");
+        eventually(&what, WITHIN, async || {
+            self.progress(user, item).await == Some(current_time)
+        })
+        .await;
+    }
+
     /// Records `user`'s Progress in `item` in Audiobookshelf, `current_time` seconds in and not
     /// Finished, as their own player would.
     async fn set_progress(&self, user: &AbsUser, item: &ItemId, current_time: f64) {
@@ -572,7 +582,7 @@ async fn a_group_without_a_handoff_or_playing_something_else_is_not_controlled()
         async || api.handoffs(&setup.bobs).await.is_empty(),
     )
     .await;
-    assert_eq!(setup.progress(&setup.alice, &episode).await, Some(60.0));
+    setup.wait_for_progress(&setup.alice, &episode, 60.0).await;
 
     // A Group playing the stream of another Group's Handoff is not playing its own: Kitchen's
     // Handoff stays active, with no notification to end it, while every control is refused,
@@ -621,7 +631,7 @@ async fn a_group_without_a_handoff_or_playing_something_else_is_not_controlled()
         async || api.handoffs(&setup.bobs).await.len() == 1,
     )
     .await;
-    assert_eq!(setup.progress(&setup.alice, &episode).await, Some(60.0));
+    setup.wait_for_progress(&setup.alice, &episode, 60.0).await;
     assert_eq!(other.group, setup.office.uuid());
     assert_eq!(api.handoffs(&setup.bobs).await, [other]);
 }
@@ -1439,9 +1449,12 @@ async fn a_forward_skip_acts_only_if_the_group_still_plays_the_handoff_after_the
     api.pause_group(&setup.bobs, setup.kitchen.uuid()).await;
     setup.set_progress(&setup.alice, &episode, 25.0).await;
     // A slow Library Server: the Group changes while the Bridge waits for the Item's length.
-    // Each skip on fresh connections, so none reuses one already through the delay.
+    // Only that lookup is held, and the Group changes once it reached the Library Server: after
+    // the skip's first read, before its read after the length. Nothing later is held.
+    let lookup = format!("GET /api/items/{}?", episode.library_item);
     let skip_while = async |change: &dyn Fn()| {
-        forwarder.delay_by(seconds(2)).await;
+        forwarder.record_requests().await;
+        forwarder.delay_next_request(lookup.clone(), seconds(2));
         let (skipped, ()) = tokio::join!(
             api.control_error(
                 &setup.bobs,
@@ -1449,7 +1462,10 @@ async fn a_forward_skip_acts_only_if_the_group_still_plays_the_handoff_after_the
                 GroupControl::Skip(Skip::Forward30)
             ),
             async {
-                tokio::time::sleep(seconds(1)).await;
+                eventually("the skip never asked for the length", WITHIN, async || {
+                    forwarder.requests().contains(&lookup)
+                })
+                .await;
                 change();
             },
         );
@@ -1486,7 +1502,7 @@ async fn a_forward_skip_acts_only_if_the_group_still_plays_the_handoff_after_the
         async || api.handoffs(&setup.bobs).await.is_empty(),
     )
     .await;
-    assert_eq!(setup.progress(&setup.alice, &episode).await, Some(60.0));
+    setup.wait_for_progress(&setup.alice, &episode, 60.0).await;
 }
 
 #[tokio::test]
