@@ -13,16 +13,17 @@
 //! GENA source/topology hints are reconciled with current state, never applied as snapshots.
 //! Takeover evidence is a foreign track URL, else, with no track, a foreign selected source,
 //! or a healthy topology read showing the Group's membership changed; an empty, failed or
-//! incomplete read is none. Within one reconciliation, a foreign source read stays evidence
-//! until the exact stream is read again. A Takeover attempts final unfinished Progress before
-//! ending (never marked Finished by Audiobookshelf itself, as no natural end was seen), or
-//! preserves an already-known Finished update without rewriting one already completed. It
-//! never controls the new source. If the old stream is gone, its last reliable playing/paused
-//! position (or a successful seek's target) is used without extrapolation; failed reads widen
-//! the normal cadence-sized accuracy gap. A confirmed regroup is kept for a start that
-//! replaces the Handoff first. Once the final attempt was made, only removing this exact
-//! stream from the store remains: retried after a storage failure without reading or writing
-//! again, and a replacement writes nothing for it.
+//! incomplete read is none. A foreign source read stays this supervisor's evidence, across
+//! later empty or failed reads and reconciliations cut short, until the exact stream is read
+//! again (by it or a control); a replacement starts without it. A Takeover attempts final
+//! unfinished Progress before ending (never marked Finished by Audiobookshelf itself, as no
+//! natural end was seen), or preserves an already-known Finished update without rewriting one
+//! already completed. It never controls the new source. If the old stream is gone, its last
+//! reliable playing/paused position (or a successful seek's target) is used without
+//! extrapolation; failed reads widen the normal cadence-sized accuracy gap. A confirmed
+//! regroup is kept for a start that replaces the Handoff first. Once the final attempt was
+//! made, only removing this exact stream from the store remains: retried after a storage
+//! failure without reading or writing again, and a replacement writes nothing for it.
 //!
 //! End-of-Item detection assumes a Group stops (`STOPPED`) on the Handoff's stream at the end
 //! of a single URL, as `sonos-fake` models it. It never relies on the position a stopped Group
@@ -166,6 +167,9 @@ struct Known {
     /// Takeover's final Progress was attempted: only removing this exact stream from the store
     /// remains, retried without reading the Group again and never written again.
     finalized: bool,
+    /// A read found a foreign source, and none of this exact stream came after it: Takeover
+    /// evidence kept until the exact stream is read again, never handed to a replacement.
+    foreign: bool,
 }
 
 /// What a start replacing a Handoff learns from its supervisor ([`Supervisors::replaced`]).
@@ -307,6 +311,7 @@ impl<S: Store> Supervisors<S> {
             regrouped: false,
             members,
             finalized: false,
+            foreign: false,
         }));
         let mut events = self.events.clone();
         events.mark_unchanged();
@@ -407,6 +412,8 @@ impl<S: Store> Supervisors<S> {
             };
             let mut known = lock(&running.known);
             known.last = seen;
+            // A successful control read this exact stream.
+            known.foreign = false;
             if let Some(position) = position {
                 known.position = position;
             }
@@ -764,9 +771,7 @@ impl<S: Store> Supervisor<S> {
             return Continue((true, Then::Wait));
         };
         let mut held = Some(turn);
-        let mut changed_source = playback
-            .as_ref()
-            .is_some_and(|playback| foreign_source(playback, &self.stream));
+        let mut changed_source = self.foreign(playback.as_ref());
         if changed_source && checked.is_none() {
             // A source hint that really changed needs a key check, but never while holding
             // the turn. Re-read playback after reacquiring it: a control may have restored it.
@@ -789,11 +794,10 @@ impl<S: Store> Supervisor<S> {
             found = current;
             at = current_at;
             playback = current_playback;
-            // The foreign source read is evidence until this exact stream is seen again: an
-            // empty or failed re-read is no restoration. `found` revalidated the Handoff.
-            changed_source = !playback
-                .as_ref()
-                .is_some_and(|playback| plays_stream(playback, &self.stream));
+            // The foreign source read is evidence until this exact stream is seen again (here
+            // or by a control meanwhile): an empty or failed re-read is no restoration.
+            // `found` revalidated the Handoff.
+            changed_source = self.foreign(playback.as_ref());
         }
         if !regrouped && !changed_source {
             let Some(playback) = playback else {
@@ -937,14 +941,15 @@ impl<S: Store> Supervisor<S> {
             self.skipped(due, "the Group did not tell what it plays");
             return Continue(Visit::Next(Then::Wait));
         };
+        // Kept for the reconciliation, which may read the Group empty by then.
+        if self.foreign(Some(&playback)) {
+            tracing::warn!(
+                group,
+                "a supervision read found a foreign source; reconciling Takeover"
+            );
+            return Continue(Visit::Reconcile);
+        }
         if !plays_stream(&playback, &self.stream) {
-            if foreign_source(&playback, &self.stream) {
-                tracing::warn!(
-                    group,
-                    "a supervision read found a foreign source; reconciling Takeover"
-                );
-                return Continue(Visit::Reconcile);
-            }
             self.empty_source(at, cadence);
             return Continue(Visit::Next(Then::Wait));
         }
@@ -1215,6 +1220,18 @@ impl<S: Store> Supervisor<S> {
         self.controls
             .write_progress(&found.active, acting, update, cause, &mut time)
             .await
+    }
+
+    /// Applies a read of what the Group plays to the Takeover evidence and returns it: a
+    /// foreign source sets it, this exact stream clears it, an empty or failed read keeps it.
+    fn foreign(&self, playback: Option<&sonos::Playback>) -> bool {
+        let mut known = self.known();
+        match playback {
+            Some(playback) if plays_stream(playback, &self.stream) => known.foreign = false,
+            Some(playback) => known.foreign |= foreign_source(playback, &self.stream),
+            None => {}
+        }
+        known.foreign
     }
 
     fn known(&self) -> MutexGuard<'_, Known> {

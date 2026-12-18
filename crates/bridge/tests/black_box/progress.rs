@@ -3504,6 +3504,224 @@ async fn takeover_evidence_is_cleared_by_the_exact_stream_read_again() {
         setup.progress(&setup.alice, &episode).await,
         Some((11.0, false))
     );
+    // The restoration reset the Radio evidence: a later empty source alone is no Takeover.
+    let reads = setup.asked(READ_POSITION);
+    setup.household.select_source(&setup.kitchen, "");
+    setup.hint(2).await;
+    eventually("Kitchen was never read for the hint", WITHIN, async || {
+        setup.asked(READ_POSITION) > reads
+    })
+    .await;
+    setup.settle().await;
+    assert_eq!(setup.handoffs().await, 1);
+    assert!(serves(&stream).await);
+    assert_eq!(proxy.progress_writes(), writes);
+}
+
+/// A hint finds Radio on Kitchen; while Alice's key is checked, Kitchen plays the exact old
+/// stream again and Bob pauses it there: the control read it, which clears the Radio
+/// evidence, so the empty re-read after it is no Takeover and the Handoff stays.
+#[tokio::test]
+async fn takeover_evidence_is_cleared_by_a_control_during_the_identity_check() {
+    let (proxy, setup) = setup_with_proxy().await;
+    let stream = alice_playing(&setup, 30).await;
+    setup.household.drop_notifications(true);
+    let mut identity = proxy.hold_next_identity_answer();
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack::new("Radio", Duration::from_secs(3600)),
+    );
+    setup.hint(1).await;
+    identity.answered().await;
+    let track = FakeTrack {
+        uri: stream.clone(),
+        ..FakeTrack::new("Old stream", Duration::from_secs(3600))
+    };
+    setup.household.play(&setup.kitchen, track);
+    setup.pause().await;
+    let reads = setup.asked(READ_POSITION);
+    setup.household.select_source(&setup.kitchen, "");
+    identity.release();
+    eventually("Kitchen was never read again", WITHIN, async || {
+        setup.asked(READ_POSITION) > reads
+    })
+    .await;
+    setup.settle().await;
+    assert_eq!(setup.handoffs().await, 1);
+    assert!(serves(&stream).await);
+}
+
+/// A hint finds Radio on Kitchen; while Alice's key is checked, the database is locked, so
+/// the reconciliation can't look the Handoff up again and is cut short; Kitchen's source is
+/// then cleared. The Radio read stays evidence for the next reconciliation, at the tick, which
+/// ends the Handoff with the cached 30, unless (`restored`) Kitchen played the exact old
+/// stream again in between and a control read it there: then the tick's failed read is no
+/// Takeover, and the Handoff stays.
+async fn evidence_after_a_storage_failure(restored: bool) {
+    let (proxy, mut setup) = setup_with_proxy().await;
+    let episode = setup.episode(0);
+    let stream = alice_playing(&setup, 30).await;
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    setup.household.drop_notifications(true);
+    let mut identity = proxy.hold_next_identity_answer();
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack::new("Radio", Duration::from_secs(3600)),
+    );
+    setup.hint(1).await;
+    identity.answered().await;
+    let lock = rusqlite::Connection::open(setup.bridge.database_path()).unwrap();
+    lock.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+    identity.release();
+    setup.bridge.wait_for_event(|event| {
+        event["message"] == "storage failed"
+            && event["operation"] == "look up a supervised Group's Handoff"
+    });
+    setup.household.select_source(&setup.kitchen, "");
+    lock.execute_batch("ROLLBACK;").unwrap();
+    assert_eq!(setup.handoffs().await, 1);
+    if restored {
+        let track = FakeTrack {
+            uri: stream.clone(),
+            ..FakeTrack::new("Old stream", Duration::from_secs(3600))
+        };
+        setup.household.play(&setup.kitchen, track);
+        setup.pause().await;
+        setup
+            .household
+            .set_fault(&setup.kitchen, Fault::FailTransportInfo);
+    }
+    let reads = setup.asked(READ);
+    setup.advance(30).await;
+    if restored {
+        eventually("Kitchen was never read at the tick", WITHIN, async || {
+            setup.asked(READ) > reads
+        })
+        .await;
+        setup.settle().await;
+        assert_eq!(setup.handoffs().await, 1);
+        assert!(serves(&stream).await);
+    } else {
+        setup.wait_until_no_handoff().await;
+        assert_gone(&stream).await;
+        setup
+            .wait_for_progress(&setup.alice, &episode, (30.0, false))
+            .await;
+    }
+}
+
+// Multi-threaded: the proxy relays Alice's held key check while the test waits on the log.
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_evidence_survives_a_reconciliation_cut_short_by_storage() {
+    evidence_after_a_storage_failure(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn takeover_evidence_is_cleared_by_a_control_reading_the_exact_stream() {
+    evidence_after_a_storage_failure(true).await;
+}
+
+/// No GENA leases. A read near the end of the Item finds Radio on Kitchen; the
+/// reconciliation it asks for reads the topology first, and before it reads Kitchen again,
+/// Kitchen's source is cleared. The Radio read is still Takeover: the cached 590 (not Radio's
+/// position, not Finished) is written over the sentinel 11, and the Handoff ends.
+#[tokio::test]
+async fn takeover_seen_near_the_end_survives_a_cleared_source_before_reconciliation() {
+    let mut setup = setup_without_subscriptions().await;
+    let episode = setup.episode(0);
+    alice_read_at(&setup, 590.0, 0).await;
+    setup
+        .set_progress(&setup.alice, &episode, 11.0, false)
+        .await;
+    let stream = setup.household.fetched(&setup.kitchen).await.uri;
+    let mut position = setup
+        .household
+        .hold_next_call(&setup.kitchen, "GetPositionInfo");
+    setup.advance(5).await;
+    position.arrived().await;
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack::new("Radio", Duration::from_secs(3600)),
+    );
+    let mut topology = setup
+        .household
+        .hold_next_call(&setup.kitchen, "GetZoneGroupState");
+    let fallback = setup
+        .household
+        .hold_next_call(&setup.office, "GetZoneGroupState");
+    position.release();
+    setup.bridge.wait_for_event(|event| {
+        event["message"] == "a supervision read found a foreign source; reconciling Takeover"
+    });
+    topology.arrived().await;
+    setup.household.select_source(&setup.kitchen, "");
+    topology.release();
+    fallback.release();
+    setup.wait_until_no_handoff().await;
+    assert_gone(&stream).await;
+    setup
+        .wait_for_progress(&setup.alice, &episode, (590.0, false))
+        .await;
+}
+
+/// As above, with Kitchen stopped at the end of the Item and its Finished write pending: that
+/// write's key check, held, comes after the read that found Kitchen stopped; the visit that
+/// made it then finds Radio at the same seam, and its reconciliation finds Kitchen's source
+/// cleared. The pending Finished is still written, and the Handoff ends.
+#[tokio::test]
+async fn takeover_seen_with_a_finished_write_pending_survives_a_cleared_source() {
+    let abs = Audiobookshelf::shared();
+    let proxy = LibraryProxy::to(abs.base_url()).await;
+    let mut setup = setup_on(abs, &proxy.url(), false).await;
+    let episode = setup.episode(0);
+    setup
+        .start(&setup.alices, &episode, Some(EPISODE_DURATIONS[0]))
+        .await;
+    let stream = setup.household.fetched(&setup.kitchen).await.uri;
+    setup.advance(590).await;
+    setup
+        .wait_for_progress(&setup.alice, &episode, (590.0, false))
+        .await;
+    setup.advance_and_settle(5).await;
+    setup.read_every_second(4).await;
+    setup.settle().await;
+    let mut identity = proxy.hold_next_identity_answer();
+    let checks = proxy.identity_requests();
+    setup.advance_and_read(1).await;
+    assert_eq!(setup.household.transport_state(&setup.kitchen), "STOPPED");
+    // Near the end the stopped read asks nothing; the Finished write it leaves due does.
+    identity.answered().await;
+    assert_eq!(proxy.identity_requests(), checks + 1);
+    let mut position = setup
+        .household
+        .hold_next_call(&setup.kitchen, "GetPositionInfo");
+    identity.release();
+    position.arrived().await;
+    setup.household.play(
+        &setup.kitchen,
+        FakeTrack::new("Radio", Duration::from_secs(3600)),
+    );
+    let mut topology = setup
+        .household
+        .hold_next_call(&setup.kitchen, "GetZoneGroupState");
+    let fallback = setup
+        .household
+        .hold_next_call(&setup.office, "GetZoneGroupState");
+    position.release();
+    setup.bridge.wait_for_event(|event| {
+        event["message"] == "a supervision read found a foreign source; reconciling Takeover"
+    });
+    topology.arrived().await;
+    setup.household.select_source(&setup.kitchen, "");
+    topology.release();
+    fallback.release();
+    setup.wait_until_no_handoff().await;
+    assert_gone(&stream).await;
+    setup
+        .wait_for_progress(&setup.alice, &episode, (EPISODE_DURATIONS[0], true))
+        .await;
 }
 
 /// An unrelated hint queued while the read that finds Kitchen stopped at the end is held:
@@ -3707,10 +3925,29 @@ async fn finished_whose_end_fails(setup: &mut Setup) -> (String, rusqlite::Conne
     setup
         .wait_for_progress(&setup.alice, &episode, (EPISODE_DURATIONS[0], true))
         .await;
-    setup.bridge.wait_for_event(|event| {
-        event["message"] == "storage failed"
-            && event["operation"] == "end a Handoff played to its end"
-    });
+    // Finished may land with its answer too late for the Bridge: then it is tried again at
+    // the next tick, at most `FINISH_TRIES` (3) times, and the end is stored after the last.
+    // A retry's key check may go unanswered while this test waits on the log.
+    for tries in 1.. {
+        let unlanded = std::cell::Cell::new(false);
+        setup.bridge.wait_for_event(|event| {
+            let try_failed = event["cause"] == "end of Item"
+                && event["finished"] == true
+                && (event["message"] == "Progress write not confirmed"
+                    || event["message"] == "Progress not written");
+            unlanded.set(try_failed);
+            try_failed
+                || (event["message"] == "storage failed"
+                    && event["operation"] == "end a Handoff played to its end")
+        });
+        if !unlanded.get() {
+            break;
+        }
+        assert!(tries <= 3, "Finished was tried more than 3 times");
+        if tries < 3 {
+            setup.advance(30).await;
+        }
+    }
     assert_eq!(setup.handoffs().await, 1);
     assert!(serves(&old_stream).await);
     (old_stream, lock)
